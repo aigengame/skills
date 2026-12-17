@@ -1,0 +1,136 @@
+import json
+from pathlib import Path
+import sys
+import unittest
+
+HERE = Path(__file__).resolve().parents[1] / "skills"
+sys.path.insert(0, str(HERE / "colab-gpu" / "scripts"))
+try:
+    from poll import DEFAULT, Race, replay
+finally:
+    sys.path.pop(0)
+
+
+def event(t, n, result, **attrs):
+    return dict(t=t, attempt=n, result=result, **attrs)
+
+
+def ready(t, n, endpoint, **attrs):
+    return event(t, n, "ready", owned=True, endpoint=endpoint, **attrs)
+
+
+def actions(result, name):
+    return [e for e in result["actions"] if e["action"] == name]
+
+
+class PolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = json.loads(DEFAULT.read_text())
+
+    def run_trace(self, *events, **args):
+        return replay(self.cfg, dict(events=events, **args))
+
+    def test_six_workers_and_stagger(self):
+        result = self.run_trace(end_s=45)
+        self.assertEqual([(e["worker"], e["t"]) for e in actions(result, "start")],
+                         [(0, 0), (2, 2), (4, 4), (3, 6), (1, 8), (5, 10)])
+        self.assertEqual(len(result["pending"]), 6)
+
+    def test_inflight_cap(self):
+        self.cfg["policy"]["parallel"] = 2
+        self.assertEqual(self.run_trace(end_s=100)["starts"], 2)
+
+    def test_zero_probe_and_smaller_vram_both_win(self):
+        for extra in ({}, {"vram_mib": 40960}, {"vram_mib": 0}):
+            result = self.run_trace(ready(3, 2, "A", **extra), ready(4, 1, "B", vram_mib=98000),
+                                    end_s=100)
+            self.assertEqual(result["winner"], 2)
+            self.assertEqual(result["starts"], 2)
+            self.assertEqual([x["attempt"] for x in actions(result, "release_intent")], [1])
+
+    def test_same_second_and_late_success(self):
+        trace = json.loads((HERE / "colab-gpu" / "example.json").read_text())
+        result = replay(self.cfg, trace)
+        self.assertEqual(result["winner"], 2)
+        self.assertEqual(len(actions(result, "keep")), 1)
+        self.assertEqual([x["attempt"] for x in actions(result, "release_intent")], [3, 4])
+        self.assertFalse(result["pending"])
+        self.assertEqual(result["starts"], 4)
+
+    def test_protected_endpoints(self):
+        r = self.run_trace(ready(7, 1, "A"), ready(7, 2, "A"), ready(8, 3, "old"),
+                           event(10, 4, "ready", endpoint="unknown"), baseline=["old"])
+        self.assertEqual(r["winner"], 1)
+        self.assertEqual(r["review"], [3, 4])
+        self.assertFalse(actions(r, "release_intent"))
+
+    def test_late_arrival_after_cancel_or_deadline(self):
+        for t, trace in [(5, [{"t": 3, "result": "cancel"}]), (600, [])]:
+            r = self.run_trace(*trace, ready(t, 1, "X"))
+            self.assertIsNone(r["winner"])
+            self.assertEqual(len(actions(r, "release_intent")), 1)
+
+    def test_throttle_honors_long_retry_after(self):
+        r = self.run_trace(event(1, 1, "throttle", retry_after_s=250), end_s=251)
+        self.assertEqual([a["t"] for a in actions(r, "start")], [0, 251])
+
+    def test_repeated_refusals_stop(self):
+        r = self.run_trace(*[event(6, n, "refused") for n in (1, 2, 3)], end_s=500)
+        self.assertEqual(r["stop"], "global_limit")
+        self.assertEqual(r["starts"], 3)
+
+    def test_transient_shared_wait(self):
+        r = self.run_trace(event(1, 1, "transient", reconciled=True), end_s=22)
+        delay = actions(r, "route_wait")[0]["until"]
+        self.assertTrue(11 <= delay <= 21)
+        starts = actions(r, "start")
+        self.assertEqual(starts[1]["t"], 2)
+        self.assertGreaterEqual([a for a in starts if a["route"] == "g4"][1]["t"], delay)
+
+    def test_uncertain_blocks_new_attempts(self):
+        for outcome in ("uncertain", "transient"):
+            r = self.run_trace(event(1, 1, outcome), end_s=500)
+            self.assertEqual((r["starts"], r["review"]), (1, [1]))
+
+    def test_shape_rejected_not_whole_family(self):
+        r = self.run_trace(event(3, 2, "rejected"), end_s=100)
+        self.assertIn("a100-std", [a["route"] for a in actions(r, "start")])
+
+    def test_fatal(self):
+        r = self.run_trace(event(1, 1, "fatal"), end_s=100)
+        self.assertEqual((r["starts"], r["stop"]), (1, "fatal"))
+
+    def test_start_budget(self):
+        self.cfg["policy"]["max_starts"] = 1
+        r = self.run_trace(event(1, 1, "transient", reconciled=True), end_s=100)
+        self.assertEqual((r["starts"], r["stop"]), (1, "budget"))
+
+    def test_invalid_or_duplicate_worker(self):
+        self.cfg["routes"]["l4"]["workers"] = [1]
+        with self.assertRaises(ValueError):
+            Race(self.cfg)
+
+    def test_late_failure_never_shortens_cooldown(self):
+        trace = dict(events=[event(t, n, "transient", reconciled=True)
+                             for t, n in [(11, 1), (12, 5), (60, 7), (61, 8)]], end_s=140)
+        r = replay(self.cfg, trace, seed=3)
+        waits = [a["until"] for a in actions(r, "route_wait")]
+        self.assertEqual(waits, sorted(waits))
+        self.assertGreaterEqual(actions(r, "start")[8]["t"], waits[-1])
+
+    def test_boolean_is_not_an_attempt(self):
+        with self.assertRaises(ValueError):
+            self.run_trace(ready(6, True, "E"))
+
+    def test_first_unbound_receipt_freezes_for_review(self):
+        r = self.run_trace(event(3, 1, "ready", owned=False), ready(4, 2, "B"), end_s=10)
+        self.assertEqual((r["starts"], r["winner"], r["review"]), (2, None, [1, 2]))
+        self.assertFalse(actions(r, "release_intent"))
+
+    def test_six_inflight_before_first_success(self):
+        r = self.run_trace(ready(11, 6, "L", vram_mib=1), end_s=20)
+        self.assertEqual((r["starts"], r["winner"], r["pending"]), (6, 6, [1, 2, 3, 4, 5]))
+
+
+if __name__ == "__main__":
+    unittest.main()

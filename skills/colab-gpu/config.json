@@ -1,0 +1,36 @@
+{
+  "routes": {
+    "g4": {
+      "gpu": "G4",
+      "high_mem": false,
+      "workers": [0, 1]
+    },
+    "a100-hm": {
+      "gpu": "A100",
+      "high_mem": true,
+      "workers": [2]
+    },
+    "a100-std": {
+      "gpu": "A100",
+      "high_mem": false,
+      "workers": [3]
+    },
+    "l4": {
+      "gpu": "L4",
+      "high_mem": false,
+      "workers": [4, 5]
+    }
+  },
+  "policy": {
+    "order": [0, 2, 4, 3, 1, 5],
+    "parallel": 6,
+    "same_route_gap_s": 6,
+    "start_gap_s": 2,
+    "deadline_s": 600,
+    "max_starts": 24,
+    "route_wait_s": [10, 20, 120],
+    "refused_wait_s": [30, 60, 120],
+    "throttle_wait_s": [60, 120, 240],
+    "max_global_refusals": 3
+  }
+}

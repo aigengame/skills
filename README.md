@@ -127,6 +127,16 @@ each area guides the next decision.](https://media.githubusercontent.com/media/a
 <details>
 <summary><strong>Execute reliably</strong></summary>
 
+#### [`colab-gpu`](skills/colab-gpu/SKILL.md)
+
+- **What:** Requests one Google Colab GPU session with a shared time and attempt
+  budget. It keeps the first successful allocation and checks for duplicates.
+- **Why:** Availability varies by GPU. A late reply can leave another paid
+  session running after the first request succeeds.
+- **When:** Use it when any of the selected G4, A100, or L4 runtimes will do.
+- **How:** Ask “Use colab-gpu to get the first available GPU within ten minutes
+  and return its session name and CLI configuration path.”
+
 #### [`gda-blender-mcp`](skills/gda-blender-mcp/SKILL.md)
 
 - **What:** Guides Blender MCP asset creation, inspection, and export for Godot,
