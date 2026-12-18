@@ -1,6 +1,6 @@
 ---
 name: artifact-review
-description: Review project documents such as issues, ADRs, architecture documents, specifications, plans, and documentation changes for correctness, requirement provenance and authority, explicit scope boundaries, usability, consistency, completeness, orthogonality, DRY, terminology accuracy, and clear prose. Distinguish technical facts from product commitments and identify requirement drift or unsupported scope before implementation. Use only when the user explicitly asks for a review of such a document or a re-review of claimed fixes to one.
+description: Review project documents such as issues, ADRs, architecture documents, specifications, plans, and documentation changes for correctness, requirement provenance and authority, explicit scope boundaries, usability, consistency, completeness, orthogonality, DRY, terminology accuracy, and clear prose. Distinguish technical facts from product commitments and identify requirement drift or unsupported scope before and during implementation. Use only when the user explicitly asks for a review of such a document or a re-review of claimed fixes to one.
 ---
 
 # Artifact Review
@@ -83,6 +83,11 @@ artifact.
   capabilities are workable.
 - When the artifact defines behavior or an implementation process, it covers
   important assumptions, boundaries, and failure paths.
+- Before you recommend expanding a defective new procedure, example command, or
+  promise in a change, verify that the new public commitment has non-circular
+  requirement standing. If it does not, recommend removing or narrowing the
+  commitment, or keeping it internal to tests, instead of adding usage steps,
+  extra checks, or pass criteria.
 - Detail and constraint match risk and purpose: constrain fragile operations while
   preserving judgment when several approaches are valid.
 - Validate critical, non-obvious claims with a representative check. Disclose what
@@ -120,6 +125,11 @@ artifact.
   registry, field, abstraction, single authority, or other mechanism. Report any
   mechanism, supported input, or contract surface that exceeds the recorded product
   outcome and hard constraints as scope inflation.
+- Apply the same non-circular provenance check to documentation changes bundled with
+  an implementation pull request, such as README updates, guides, or PR descriptions.
+  Do not treat a newly added helper, internal check, or test-only mechanism in the PR
+  diff as authority to promote it into a public command, contract, or permanent
+  guarantee. Report that promotion as scope inflation.
 - Treat an NFR as a platformization candidate whenever it promotes a bounded quality
   concern into reusable infrastructure and creates continuing variant, extension,
   lifecycle, compatibility, registration, synchronization, operation, or maintenance
@@ -323,7 +333,11 @@ perform other remote writes only when the user explicitly authorizes them.
   even when prior findings concerned only content.
 - Review scope added or changed since the previous review.
 - Verify that a fix did not turn an observation into a requirement, add an unsupported
-  obligation, or restore rejected scope under a new name.
+  obligation, or restore rejected scope under a new name. Treat prior review
+  suggestions the same way: an earlier review comment is not independent product
+  authority. If successive fixes keep expanding a newly added document surface or
+  command, trace back to the originating acceptance criteria and consider retracting
+  the added commitment instead of hardening it further.
 - For an option excluded by an accepted decision, verify that the constraint,
   rationale, and necessary mitigations appear in the appropriate authoritative
   material.
