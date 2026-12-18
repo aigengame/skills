@@ -18,10 +18,12 @@ or suggesting the wrong solution. Judge separately:
 - Whether the suggested change is an appropriate and sufficiently small solution.
 
 **Requirement standing** is current authority that the product owes a behavior, such as a recorded
-user outcome, approved acceptance criterion, accepted compatibility obligation, current public
-promise, or hard safety, integrity, or interoperability constraint. A probe, current behavior,
-review finding, or regression test can prove a fact without establishing that the current goal must
-support it.
+user outcome, approved acceptance criterion, accepted compatibility obligation, a current public
+promise that existed before this PR, or hard safety, integrity, or interoperability constraint. A
+probe, current behavior, review finding, or regression test can prove a fact without establishing
+that the current goal must support it. Code, tests, or documentation added by this PR are derived
+artifacts: they inherit standing only when they trace to an authority outside this PR, and cannot
+prove their own standing.
 
 Protect correctness, existing working results, fast feedback, reversible changes, and long-term
 comprehensibility. Do not introduce disproportionate software entropy merely to close a review,
@@ -106,6 +108,17 @@ For each finding, decide technical truth and requirement standing separately. A 
 disprove the proposed mechanism without establishing that the product must support a broader input,
 platform, mode, or lifecycle. Before generalizing, identify the approved outcome that requires the
 broader behavior.
+
+When a review counterexample targets a mechanism, test, or documentation promise introduced by this
+PR, trace past this PR to an external authority. Do this especially in a second review round on the
+same mechanism. Valid external authorities are the originating requirement, a current public promise
+from before this PR, a hard constraint, or an explicit owner decision:
+
+- If external authority requires that behavior, fix the defect cleanly.
+- If the mechanism or promise traces only to an earlier draft in this PR (self-generated scope
+  drift), do not harden it into a broader public contract. Compare retracting the claim, narrowing
+  the scope, or moving checks to tests, or route it to **Decision Required** when an owner must
+  decide.
 
 When published text and behavior conflict, trace the authority and history of both. Do not assume
 that the text is stale or that current behavior is intended. A documentation-only repair can ratify
