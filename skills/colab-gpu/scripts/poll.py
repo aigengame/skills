@@ -17,14 +17,18 @@ def positive(x):
 
 def parse(config):
     routes, p = config["routes"], config["policy"]
+    if not isinstance(routes, dict) or not isinstance(p, dict):
+        raise ValueError("routes and policy must be objects")
     seen = set()
     for key, route in routes.items():
         if not key or not isinstance(route, dict) or set(route) != {"gpu", "high_mem"}:
             raise ValueError("Each named route must contain only gpu and high_mem")
-        spec = route["gpu"], route["high_mem"]
-        if (not isinstance(spec[0], str) or not re.fullmatch("[A-Z][A-Z0-9]*", spec[0])
-                or type(spec[1]) is not bool):
+        gpu, high_mem = route["gpu"], route["high_mem"]
+        if (not isinstance(gpu, str) or not re.fullmatch("[A-Z][A-Z0-9]*", gpu)
+                or type(high_mem) is not bool):
             raise ValueError("Invalid GPU request")
+        # Colab CLI 0.8.1 ignores --high-mem on L4. Compare effective requests.
+        spec = gpu, high_mem and gpu != "L4"
         if spec in seen:
             raise ValueError("Duplicate request shape. Repeat its name in policy.order instead.")
         seen.add(spec)
@@ -45,11 +49,12 @@ def parse(config):
 
 class Race:
     """One local coordinator is the only writer. Times are elapsed seconds."""
-    def __init__(self, config, baseline=(), seed=None):
+    def __init__(self, config, seed=None):
         self.slots, self.p = parse(config)
+        self.routes = config["routes"]
         self.queue = deque(range(len(self.slots)))
         self.rng = Random(seed)
-        self.baseline = set(baseline)
+        self.baseline = set()
         self.active, self.owned, self.log = {}, {}, []
         self.last_start = {}
         self.closed = False
@@ -195,8 +200,16 @@ def summarize(state):
                 attempts=list(attempts.values()))
 
 
-def replay(config, trace, seed=0):
-    race = Race(config, trace.get("baseline", []), seed)
+def load_race(path, parser, seed=None):
+    """Validate the same configuration before preview, replay or allocation."""
+    try:
+        return Race(json.loads(path.read_text()), seed=seed)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        parser.error(f"Invalid configuration: {exc}")
+
+
+def replay(race, trace):
+    race.baseline = set(trace.get("baseline", []))
     cursor = 0
     for t, events in groupby(trace["events"], key=lambda e: e["t"]):
         if type(t) is not int or t < cursor:
@@ -235,19 +248,18 @@ def main():
         except KeyError as exc:
             ap.error(f"Missing field in run state: {exc}")
     else:
-        config = json.loads(args.config.read_text())
+        race = load_race(args.config, ap, args.seed)
         if args.replay:
-            trace = json.loads(args.replay.read_text())
-            if "done" in trace:
-                ap.error("Use --summary for a recorded run")
-            data = replay(config, trace, args.seed)
-        else:
             try:
-                slots, p = parse(config)
-            except (KeyError, ValueError) as exc:
-                ap.error(f"Invalid configuration: {exc}")
-            data = {"slots": [{"slot": i, "route": name, **config["routes"][name]}
-                              for i, name in enumerate(slots)], "policy": p}
+                trace = json.loads(args.replay.read_text())
+                if "done" in trace:
+                    ap.error("Use --summary for a recorded run")
+                data = replay(race, trace)
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                ap.error(f"Invalid trace for this policy: {exc}")
+        else:
+            data = {"slots": [{"slot": i, "route": name, **race.routes[name]}
+                              for i, name in enumerate(race.slots)], "policy": race.p}
     print(json.dumps(data, indent=2))
 
 

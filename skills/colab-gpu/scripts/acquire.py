@@ -11,7 +11,7 @@ import sys
 import time
 import uuid
 
-from poll import DEFAULT, Race
+from poll import DEFAULT, load_race
 
 
 async def cli(path, *args, timeout=30):
@@ -86,10 +86,9 @@ def classify(code, text):
 
 
 class Coordinator:
-    def __init__(self, directory, config):
+    def __init__(self, directory, race):
         self.directory = directory
-        self.routes = config["routes"]
-        self.race = Race(config)
+        self.race = race
         self.inventory_s = None
         self.prefix = "cg-" + uuid.uuid4().hex[:16]
         self.jobs = {}
@@ -115,7 +114,7 @@ class Coordinator:
 
     async def request(self, n):
         job = self.jobs[n]
-        route = self.routes[job["route"]]
+        route = self.race.routes[job["route"]]
         args = ["new", "-s", job["session"], "--gpu", route["gpu"]]
         if route["high_mem"]:
             args.append("--high-mem")
@@ -157,17 +156,19 @@ class Coordinator:
         r = self.race
         n, kind = event["attempt"], event["result"]
         job = self.jobs[n]
-        if kind in ("ready", "uncertain", "transient", "refused"):
+        if not event.get("owned") and kind in ("ready", "uncertain", "transient", "refused"):
             lookup = self.elapsed()
             rows = await sessions(job["config"])
-            event["lookup_s"] = round(self.elapsed() - lookup, 3)
+            confirmed = self.elapsed()
+            event["lookup_s"] = round(confirmed - lookup, 3)
             matches = [ep for ep, name in (rows or {}).items() if name == job["session"]]
             if len(matches) == 1:
-                if kind != "ready":
-                    t = self.elapsed()  # Only the lookup confirmed this allocation.
-                job["endpoint"] = matches[0]
-                job["received_s"] = t
                 event.update(result="ready", endpoint=matches[0], owned=True)
+                if kind != "ready":
+                    # Recovery is a new receipt. Replies that arrived during the
+                    # lookup must reach the winner and deadline checks first.
+                    self.results.put_nowait((confirmed, event))
+                    return
             elif kind in ("transient", "refused"):
                 clean = rows is not None and not (
                     set(rows) - r.baseline - set(r.owned)
@@ -176,6 +177,8 @@ class Coordinator:
                     event["result"] = "uncertain"
                 else:
                     event["reconciled"] = True
+        if event.get("owned"):
+            job.update(endpoint=event["endpoint"], received_s=t)
         if self.cancelled or (self.directory / "cancel").exists():
             r.freeze(t, "user")
         if t >= r.p["deadline_s"]:
@@ -236,10 +239,7 @@ def main():
     if args.command == "cancel":
         (directory / "cancel").touch()
         return 0
-    try:
-        controller = Coordinator(directory, json.loads(args.config.read_text()))
-    except (KeyError, ValueError) as exc:
-        parser.error(f"Invalid configuration: {exc}")
+    controller = Coordinator(directory, load_race(args.config, parser))
 
     def cancel(*_):
         controller.cancelled = True

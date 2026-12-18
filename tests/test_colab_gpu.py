@@ -1,11 +1,17 @@
+import asyncio
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parents[1] / "skills"
 sys.path.insert(0, str(HERE / "colab-gpu" / "scripts"))
 try:
+    import acquire
     from poll import DEFAULT, Race, replay, summarize
 finally:
     sys.path.pop(0)
@@ -28,7 +34,7 @@ class PolicyTests(unittest.TestCase):
         self.cfg = json.loads(DEFAULT.read_text())
 
     def run_trace(self, *events, **args):
-        return replay(self.cfg, dict(events=events, **args))
+        return replay(Race(self.cfg, seed=0), dict(events=events, **args))
 
     def test_default_slots_and_stagger(self):
         result = self.run_trace(end_s=45)
@@ -68,7 +74,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_same_second_and_late_success(self):
         trace = json.loads((HERE / "colab-gpu" / "example.json").read_text())
-        result = replay(self.cfg, trace)
+        result = replay(Race(self.cfg, seed=0), trace)
         self.assertEqual(result["winner"], 2)
         self.assertEqual(len(actions(result, "keep")), 1)
         self.assertEqual([x["attempt"] for x in actions(result, "release_intent")], [3, 4])
@@ -167,10 +173,16 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Race(self.cfg)
 
+    def test_l4_has_one_effective_shape(self):
+        self.cfg["routes"]["l4-hm"] = dict(gpu="L4", high_mem=True)
+        self.cfg["policy"]["order"] = ["l4", "l4-hm"]
+        with self.assertRaisesRegex(ValueError, "Duplicate request shape"):
+            Race(self.cfg)
+
     def test_late_failure_never_shortens_cooldown(self):
         trace = dict(events=[event(t, n, "transient", reconciled=True)
                              for t, n in [(11, 1), (12, 5), (60, 7), (61, 8)]], end_s=140)
-        r = replay(self.cfg, trace, seed=3)
+        r = replay(Race(self.cfg, seed=3), trace)
         waits = [a["until"] for a in actions(r, "route_wait")]
         self.assertEqual(waits, sorted(waits))
         self.assertGreaterEqual(actions(r, "start")[8]["t"], waits[-1])
@@ -187,6 +199,59 @@ class PolicyTests(unittest.TestCase):
     def test_six_inflight_before_first_success(self):
         r = self.run_trace(ready(11, 6, "L", vram_mib=1), end_s=20)
         self.assertEqual((r["starts"], r["winner"], r["pending"]), (6, 6, [1, 2, 3, 4, 5]))
+
+
+class ReceiptOrderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_ready_during_recovery_wins_even_if_lookup_crosses_deadline(self):
+        for recovery in (1.21, 2.11):
+            with self.subTest(recovery=recovery), tempfile.TemporaryDirectory() as tmp:
+                cfg = json.loads(DEFAULT.read_text())
+                cfg["policy"].update(start_gap_s=1, deadline_s=2)
+                coordinator = acquire.Coordinator(Path(tmp) / "run", Race(cfg))
+                now = 0
+                coordinator.elapsed = lambda: now
+                second_started = asyncio.Event()
+                lookup = asyncio.Event()
+                replied = asyncio.Event()
+
+                async def request(path, *args, timeout):
+                    nonlocal now
+                    self.assertEqual(args[0], "new")
+                    if Path(path).name == "cli-1.json":
+                        now = 1
+                        await second_started.wait()
+                        return None, ""
+                    second_started.set()
+                    await lookup.wait()
+                    now = 1.06
+                    replied.set()
+                    return 0, "[colab] Session READY."
+
+                async def sessions(path):
+                    nonlocal now
+                    if Path(path).name == "inventory.json":
+                        return {}
+                    if Path(path).name == "cli-1.json":
+                        lookup.set()
+                        await replied.wait()
+                        now = recovery
+                        return {"first": coordinator.jobs[1]["session"]}
+                    return {"second": coordinator.jobs[2]["session"]}
+
+                with (patch.object(acquire, "cli", request), patch.object(acquire, "sessions", sessions),
+                      patch.object(coordinator, "release", return_value=True) as release,
+                      redirect_stdout(io.StringIO()) as output):
+                    code = await asyncio.wait_for(coordinator.run(), 3)
+                self.assertEqual(code, 0)
+                handoff, final = map(json.loads, output.getvalue().splitlines())
+                self.assertEqual(handoff["winner"]["endpoint"], "second")
+                self.assertEqual(handoff["winner"]["received_s"], 1.06)
+                self.assertEqual(handoff["winner"]["verified_s"], recovery)
+                self.assertEqual(handoff["pending"], [1])
+                self.assertEqual(coordinator.jobs[1]["received_s"], recovery)
+                self.assertEqual(final["released"], [1])
+                self.assertEqual(final["starts"], 2)
+                release.assert_awaited_once_with(1)
 
 
 if __name__ == "__main__":

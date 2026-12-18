@@ -19,22 +19,25 @@ run only when the user has authorized GPU acquisition.
 ## Choose the requests
 
 Preview the [configuration](config.json) and [scheduling policy](scripts/poll.py)
-without making any requests.
+offline.
 
 ```sh
 python3 scripts/poll.py
-python3 scripts/poll.py --replay example.json
 ```
 
 The default order has six slots, two each for G4, A100 and L4. The
 `a100-hm` route requests extra host RAM. This flag does not guarantee GPU memory.
-[The example](example.json) keeps the first A100 even when a larger one arrives later.
+The [example trace](example.json) uses the default policy and its attempt IDs.
+Run `python3 scripts/poll.py --replay example.json` with the default configuration.
+The first A100 wins even when a larger one arrives later.
 
-To customize requests, copy the configuration outside the skill and pass the
-same `--config PATH` to the preview and the coordinator.
+To customize requests, copy the configuration outside the skill.
+Preview it with `python3 scripts/poll.py --config PATH`. Pass the same
+`--config PATH` to the coordinator.
 
 - Define each request shape once in `routes` with `gpu` and `high_mem`.
-  Use GPU options supported by `colab new --help`.
+  Use GPU options supported by `colab new --help`. The CLI ignores
+  `--high-mem` for L4. Define one L4 route with `high_mem` set to `false`.
 - List route names in `policy.order`. Each position is a slot for one
   in-flight allocation. The script assigns slot numbers starting at zero.
   Repeat a name for additional slots. Omit it to exclude that route.
@@ -49,7 +52,8 @@ same `--config PATH` to the preview and the coordinator.
   increase the randomized delay. Identical requests share a cooldown.
 - A rejected shape disables that route. Reconciled 502, 503 and 504 errors
   delay one route. Allocation refusals and rate limits delay all routes.
-  Three such responses stop new requests. Respect any longer server delay.
+  Three such responses stop new requests. For HTTP 429, the coordinator
+  honors a longer `Retry-After` delay if the CLI prints it in whole seconds.
   Authentication errors or uncertain ownership stop new requests.
 
 ## Start one coordinator
@@ -80,14 +84,21 @@ are seconds from coordinator startup unless marked as durations.
 1. **Receipt.** The first successful reply stops new starts.
    `winner.received_s` records when the CLI reported success. If the reply
    was lost, it records when the inventory lookup recovered the assignment.
+   The earliest receipt before the deadline takes priority. Verification
+   can finish after the deadline. If ownership of the first success is
+   unclear, the coordinator reports it for review.
 2. **Handoff.** As soon as a report contains a winner with `verified_s`,
    give the caller its `session`, private `config` path and requested route. The
    coordinator has verified the unique assignment outside the initial
    inventory. The caller can use it while `done` is still false.
 3. **Completion.** Keep the coordinator running and monitor it until
    `done: true`. Late requests can still succeed. Report the final
-   `elapsed_s`, attempt count, confirmed releases and IDs that need review. Do not
-   terminate the coordinator at handoff.
+   `elapsed_s`, attempt count, confirmed releases and attempt IDs that need
+   review. Do not terminate the coordinator at handoff.
+
+`pending`, `released` and `review` list attempt IDs starting at 1. Look up
+each ID under `jobs` in `state.json`. For example, `review: [1]` refers to
+`jobs["1"]`. A slot can serve multiple attempts.
 
 To cancel before success, run `python3 scripts/acquire.py cancel --run-dir "$RUN"`.
 Allow time for pending requests and cleanup after cancellation or the deadline.

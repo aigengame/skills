@@ -6,15 +6,22 @@
     "l4":       {"gpu": "L4",   "high_mem": false}
   },
   "policy": {
-    "order": ["g4", "a100-hm", "l4", "a100-std", "g4", "l4"],
+    "order": [
+      "g4",
+      "a100-hm",
+      "l4",
+      "a100-std",
+      "g4",
+      "l4"
+    ],
     "parallel": 6,
-    "same_route_gap_s": 6,
-    "start_gap_s": 2,
     "deadline_s": 600,
     "max_starts": 24,
+    "max_global_refusals": 3,
+    "start_gap_s": 2,
+    "same_route_gap_s": 6,
     "route_wait_s": [10, 20, 120],
     "refused_wait_s": [30, 60, 120],
-    "throttle_wait_s": [60, 120, 240],
-    "max_global_refusals": 3
+    "throttle_wait_s": [60, 120, 240]
   }
 }

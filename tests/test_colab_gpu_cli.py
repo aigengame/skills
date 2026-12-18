@@ -41,9 +41,10 @@ elif verb == "new":
     assert args[0] == "-s" and args[2] == "--gpu"
     session = args[1]
     n = int(session.split("-")[-1])
-    if mode in ("refused", "transient", "throttle"):
+    if mode in ("refused", "transient", "throttle", "throttle-delay"):
         print({"refused": "[colab] Allocation refused (precondition failed).",
                "transient": "[colab] Backend returned HTTP 503 while allocating G4.",
+               "throttle-delay": "HTTP 429 Too Many Requests\nRetry-After: 300\n",
                "throttle": "HTTP 429 Too Many Requests"}[mode], "PRIVATE_TEST_OUTPUT")
         sys.exit(1)
     if mode == "rejected":
@@ -149,6 +150,31 @@ class CliTests(unittest.TestCase):
         self.assertIn("policy.order", proc.stderr)
         self.assertFalse(self.directory.exists())
 
+    def test_config_errors_are_consistent_before_any_request(self):
+        poll = [sys.executable, "-B", str(ENTRY.with_name("poll.py"))]
+        commands = [self.command("start"), poll, [*poll, "--replay", str(SKILL / "example.json")]]
+        self.cfg["policy"]["order"] = ["missing"]
+        for content in ("{", json.dumps(self.cfg)):
+            self.path.write_text(content)
+            for cmd in commands:
+                with self.subTest(command=cmd, config=content):
+                    proc = subprocess.run([*cmd, "--config", str(self.path)], env=self.environment("success"),
+                                          capture_output=True, text=True, timeout=3)
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("Invalid configuration", proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertFalse(self.directory.exists())
+
+    def test_replay_reports_a_trace_that_does_not_match_the_policy(self):
+        self.cfg["policy"].update(order=["l4", "a100-std", "l4"], parallel=2)
+        self.path.write_text(json.dumps(self.cfg))
+        proc = subprocess.run([sys.executable, "-B", str(ENTRY.with_name("poll.py")),
+                               "--config", str(self.path), "--replay", str(SKILL / "example.json")],
+                              env=self.environment("success"), capture_output=True, text=True, timeout=3)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("trace", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
     def summary(self):
         state = self.directory / "state.json"
         original = state.read_bytes()
@@ -173,13 +199,16 @@ class CliTests(unittest.TestCase):
         self.assertEqual(len(self.calls("new")), 1)
 
     def test_refusal_and_throttle_keep_http_status(self):
-        for mode, status in (("refused", 412), ("throttle", 429)):
+        for mode, status, result, delay in (("refused", 412, "refused", None),
+                                             ("throttle", 429, "throttle", None),
+                                             ("throttle-delay", 429, "throttle", 300)):
             with self.subTest(mode=mode):
                 self.directory = self.root / mode
                 self.cfg["policy"]["max_global_refusals"] = 1
                 self.invoke(mode, 1)
                 row, = self.summary()["attempts"]
-                self.assertEqual((row["http_status"], row["result"]), (status, mode))
+                self.assertEqual((row["http_status"], row["result"]), (status, result))
+                self.assertEqual(row.get("retry_after_s"), delay)
                 self.assertEqual(row["backoff_skipped"], "global_limit")
 
     def test_first_reply_wins_late_session_released(self):
@@ -221,10 +250,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual([p.name for p in self.directory.glob("vm-*")], ["vm-ep6"])
 
     def test_unverified_release_is_reported(self):
+        self.cfg["policy"].update(order=["l4", "a100-std", "l4"], parallel=2)
         report = self.invoke("leak", 2)
         self.assertEqual(report["review"], [1])
         self.assertEqual(report["released"], [])
         self.assertEqual(report["winner"]["endpoint"], "ep2")
+        jobs = json.loads((self.directory / "state.json").read_text())["jobs"]
+        self.assertEqual(jobs[str(report["review"][0])]["slot"], 0)
+        self.assertEqual(report["winner"]["slot"], 1)
 
     def test_unknown_allocation_preserved(self):
         report = self.invoke("orphan", 2)
