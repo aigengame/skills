@@ -199,17 +199,19 @@ class CliTests(unittest.TestCase):
         self.assertEqual(len(self.calls("new")), 1)
 
     def test_refusal_and_throttle_keep_http_status(self):
+        policy = self.cfg["policy"]
         for mode, status, result, delay in (("refused", 412, "refused", None),
                                              ("throttle", 429, "throttle", None),
                                              ("throttle-delay", 429, "throttle", 300)):
             with self.subTest(mode=mode):
                 self.directory = self.root / mode
-                self.cfg["policy"]["max_global_refusals"] = 1
-                self.invoke(mode, 1)
+                limit = result + "_limit"
+                self.cfg["policy"] = {**policy, limit: 1}
+                self.assertEqual(self.invoke(mode, 1)["stop"], limit)
                 row, = self.summary()["attempts"]
                 self.assertEqual((row["http_status"], row["result"]), (status, result))
                 self.assertEqual(row.get("retry_after_s"), delay)
-                self.assertEqual(row["backoff_skipped"], "global_limit")
+                self.assertEqual(row["backoff_skipped"], limit)
 
     def test_first_reply_wins_late_session_released(self):
         report = self.invoke("race")

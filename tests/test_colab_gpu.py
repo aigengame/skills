@@ -98,11 +98,24 @@ class PolicyTests(unittest.TestCase):
         r = self.run_trace(event(1, 1, "throttle", retry_after_s=250), end_s=251)
         self.assertEqual([a["t"] for a in actions(r, "start")], [0, 251])
 
-    def test_repeated_refusals_stop(self):
-        r = self.run_trace(*[event(6, n, "refused") for n in (1, 2, 3)], end_s=500)
-        self.assertEqual(r["stop"], "global_limit")
-        self.assertEqual(r["starts"], 3)
-        self.assertEqual(len(actions(r, "global_wait")), 2)
+    def test_default_response_limits_across_routes(self):
+        for kind, limit in (("refused", 6), ("throttle", 3)):
+            with self.subTest(kind=kind):
+                replies = [event(2 * limit, n, kind) for n in range(1, limit + 1)]
+                r = self.run_trace(*replies, end_s=500)
+                self.assertEqual(r["stop"], kind + "_limit")
+                self.assertEqual(r["starts"], limit)
+                self.assertEqual(len(actions(r, "global_wait")), limit - 1)
+
+    def test_mixed_responses_count_separately_across_retries(self):
+        self.cfg["policy"].update(refused_limit=3, throttle_limit=2,
+                                  refused_wait_s=[1, 1, 1], throttle_wait_s=[1, 1, 1])
+        for last in ("refused", "throttle"):
+            with self.subTest(last=last):
+                r = self.run_trace(event(6, 1, "refused"), event(6, 2, "throttle"),
+                                   event(6, 3, "refused"), event(8, 4, last))
+                self.assertEqual([a["t"] for a in actions(r, "start")], [0, 2, 4, 7])
+                self.assertEqual(r["stop"], last + "_limit")
 
     def test_drain_accounts_for_late_errors_without_retrying(self):
         r = self.run_trace(ready(9, 3, "L"), event(10, 4, "refused"),
@@ -162,6 +175,17 @@ class PolicyTests(unittest.TestCase):
             self.cfg["policy"]["order"] = order
             with self.subTest(order=order), self.assertRaises(ValueError):
                 Race(self.cfg)
+
+    def test_response_limits_are_required_positive_integers(self):
+        for key in ("refused_limit", "throttle_limit"):
+            policy = self.cfg["policy"].copy()
+            del policy[key]
+            with self.subTest(key=key), self.assertRaisesRegex(KeyError, key):
+                Race({**self.cfg, "policy": policy})
+            for value in (0, True, 1.5):
+                policy[key] = value
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    Race({**self.cfg, "policy": policy})
 
     def test_routes_accept_only_gpu_and_high_mem(self):
         self.cfg["routes"]["l4"]["workers"] = [0]

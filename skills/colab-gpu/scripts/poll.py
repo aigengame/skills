@@ -37,7 +37,7 @@ def parse(config):
             or any(not isinstance(name, str) or name not in routes for name in order)):
         raise ValueError("policy.order must be a nonempty list of known route names")
     for k in ("parallel", "start_gap_s", "same_route_gap_s", "deadline_s",
-              "max_starts", "max_global_refusals"):
+              "max_starts", "refused_limit", "throttle_limit"):
         if not positive(p[k]):
             raise ValueError(k)
     for k in ("route_wait_s", "refused_wait_s", "throttle_wait_s"):
@@ -60,9 +60,10 @@ class Race:
         self.closed = False
         self.unbound_first = False
         self.blocked, self.review = set(), []
-        self.cooldown, self.fail = Counter(), Counter()
+        self.cooldown, self.route_failures = Counter(), Counter()
+        self.global_failures = Counter()
         self.stop_reason = self.winner = None
-        self.starts = self.next_start = self.global_count = 0
+        self.starts = self.next_start = 0
 
     def emit(self, t, action, **data):
         self.log.append(dict(t=t, action=action, **data))
@@ -151,9 +152,10 @@ class Race:
             self.blocked.add(route)
         elif kind in ("transient", "refused", "throttle"):
             if not self.stop_reason and kind != "transient":
-                self.global_count += 1
-                if self.global_count >= self.p["max_global_refusals"]:
-                    self.freeze(t, "global_limit")
+                limit = kind + "_limit"
+                self.global_failures[kind] += 1
+                if self.global_failures[kind] >= self.p[limit]:
+                    self.freeze(t, limit)
             if self.stop_reason or self.starts >= self.p["max_starts"]:
                 self.emit(t, "backoff_skipped", attempt=attempt, reason=self.stop_reason or "budget")
                 return
@@ -163,13 +165,12 @@ class Race:
 
     def backoff(self, t, route, kind, retry_after):
         if kind == "transient":
-            self.fail[route] += 1
-            until = t + self.delay("route_wait_s", self.fail[route])
+            self.route_failures[route] += 1
+            until = t + self.delay("route_wait_s", self.route_failures[route])
             self.cooldown[route] = max(self.cooldown[route], until)
             self.emit(t, "route_wait", route=route, until=self.cooldown[route])
         else:
-            self.fail[kind] += 1
-            pause = self.delay(kind + "_wait_s", self.fail[kind])
+            pause = self.delay(kind + "_wait_s", self.global_failures[kind])
             self.next_start = max(self.next_start, t + max(pause, retry_after))
             self.emit(t, "global_wait", until=self.next_start)
 

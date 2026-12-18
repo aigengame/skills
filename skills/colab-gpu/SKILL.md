@@ -50,11 +50,16 @@ Preview it with `python3 scripts/poll.py --config PATH`. Pass the same
 - The defaults allow 24 starts within 600 seconds. Each wait array contains
   the initial lower bound, upper bound and cap in seconds. Repeated failures
   increase the randomized delay. Identical requests share a cooldown.
-- A rejected shape disables that route. Reconciled 502, 503 and 504 errors
-  delay one route. Allocation refusals and rate limits delay all routes.
-  Three such responses stop new requests. For HTTP 429, the coordinator
-  honors a longer `Retry-After` delay if the CLI prints it in whole seconds.
-  Authentication errors or uncertain ownership stop new requests.
+- A rejected shape disables that route. Reconciled HTTP 502, 503 and 504
+  errors delay only that route. Authentication errors or uncertain
+  ownership stop new requests.
+- Allocation refusals (HTTP 412) and rate limits (HTTP 429) delay all routes.
+  The coordinator counts each type separately across all routes for the run.
+  Set `policy.refused_limit` (default 6) and `policy.throttle_limit` (default 3)
+  to positive integers. Reaching either limit stops new requests. The report's
+  `stop` field identifies the limit as `refused_limit` or `throttle_limit`.
+  For HTTP 429, the coordinator honors a longer `Retry-After` delay if the CLI
+  prints it in whole seconds.
 
 ## Start one coordinator
 
