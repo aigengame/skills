@@ -1,4 +1,4 @@
-<!-- skills-readme-i18n: source=README.md sha256=c98cef4af726491414905170a92ff9aab92be202c438c1c861bed1ae4e537d7f -->
+<!-- skills-readme-i18n: source=README.md sha256=8f5e6ca87d0c2566751529f345f39f647de7a9822b1974cc350e1d7ebf7084e8 -->
 
 # AIGen Game Agent Skills：在复杂多变的环境中，以证据驱动软件交付
 
@@ -100,7 +100,7 @@
 
 - **做什么：** 在统一的时间和次数限制内并发申请 Google Colab GPU，保留首个成功的会话，核查并回收重复分配。
 - **为什么：** 各型号的可用性会变化。首个申请成功后，迟到的请求仍可能产生额外计费。
-- **何时使用：** 可以接受所选 G4、A100 或 L4 中任一型号时。
+- **何时使用：** 当多个可选 Colab GPU 型号（默认 L4、A100 或 G4，可按需覆盖）中任一型号都满足任务要求时。
 - **怎么用：** “使用 colab-gpu 在十分钟内申请首台可用 GPU，返回会话名和 CLI 配置路径。”
 
 #### [`gda-blender-mcp`](../skills/gda-blender-mcp/SKILL.md)

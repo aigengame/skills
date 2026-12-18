@@ -133,8 +133,9 @@ each area guides the next decision.](https://media.githubusercontent.com/media/a
   budget. It keeps the first successful allocation and checks for duplicates.
 - **Why:** Availability varies by GPU. A late reply can leave another paid
   session running after the first request succeeds.
-- **When:** Use it when any of the selected G4, A100, or L4 runtimes will do.
-- **How:** Ask “Use colab-gpu to get the first available GPU within ten minutes
+- **When:** Use it when any of several configured Colab GPU runtimes (by default
+  L4, A100, or G4) meets the task requirements.
+- **How:** Ask: “Use colab-gpu to get the first available GPU within ten minutes
   and return its session name and CLI configuration path.”
 
 #### [`gda-blender-mcp`](skills/gda-blender-mcp/SKILL.md)

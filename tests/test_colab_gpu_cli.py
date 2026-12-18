@@ -23,6 +23,8 @@ mode = os.environ["TEST_MODE"]
 with (root / "calls").open("a") as stream:
     stream.write(json.dumps([verb, *args]) + "\n")
 if verb == "sessions":
+    if mode == "stderr-warning":
+        print("Warning: Keyring 'login' is locked; waiting on unlock prompt.", file=sys.stderr)
     if mode == "bad-inventory":
         print("unexpected format")
         sys.exit(0)
@@ -41,14 +43,39 @@ elif verb == "new":
     assert args[0] == "-s" and args[2] == "--gpu"
     session = args[1]
     n = int(session.split("-")[-1])
-    if mode in ("refused", "transient", "throttle", "throttle-delay"):
+    if mode == "auth-eof":
+        print("To authorize colab-cli, visit this URL in any browser:", file=sys.stderr)
+        print("EOFError: EOF when reading a line PRIVATE_TEST_OUTPUT", file=sys.stderr)
+        sys.exit(1)
+    if mode in ("refused", "transient", "throttle"):
         print({"refused": "[colab] Allocation refused (precondition failed).",
-               "transient": "[colab] Backend returned HTTP 503 while allocating G4.",
-               "throttle-delay": "HTTP 429 Too Many Requests\nRetry-After: 300\n",
-               "throttle": "HTTP 429 Too Many Requests"}[mode], "PRIVATE_TEST_OUTPUT")
+               "transient": "[colab] Backend returned HTTP 503 while allocating L4.",
+               "throttle": "Failed to issue request: Too Many Requests"}[mode],
+              "PRIVATE_TEST_OUTPUT", file=sys.stderr)
         sys.exit(1)
     if mode == "rejected":
-        print("[colab] Backend rejected accelerator 'A100'.")
+        print("[colab] Backend rejected accelerator 'A100'.", file=sys.stderr)
+        sys.exit(1)
+    if mode in ("race-with-refused", "race-with-transient"):
+        if n == 1:
+            # Attempt 1 creates the VM on the server, then sleeps so attempt 2's
+            # 412/503 arrives while ep1 exists on the server but is not yet in r.owned.
+            (root / "vm-ep1").touch()
+            config.write_text(f"{session} ep1")
+            end = time.monotonic() + 5
+            while not (root / "sibling-done").exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            time.sleep(0.15)
+            print("[colab] Session READY.")
+            sys.exit(0)
+        end = time.monotonic() + 5
+        while not (root / "vm-ep1").exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        (root / "sibling-done").touch()
+        if mode == "race-with-refused":
+            print("[colab] Allocation refused (precondition failed).", file=sys.stderr)
+        else:
+            print("[colab] Backend returned HTTP 503 while allocating A100.", file=sys.stderr)
         sys.exit(1)
     if mode == "cancel":
         end = time.monotonic() + 5
@@ -71,12 +98,12 @@ elif verb == "new":
     if ep != "old":
         (root / f"vm-{ep}").touch()
     if mode == "refused-orphan":
-        print("[colab] Allocation refused (precondition failed).")
+        print("[colab] Allocation refused (precondition failed).", file=sys.stderr)
         sys.exit(1)
     if mode != "orphan":
         config.write_text(f"{session} {ep}")
     if mode in ("orphan", "lost-reply", "cancel-during-lookup"):
-        print("ReadTimeout: PRIVATE_TEST_OUTPUT")
+        print("ReadTimeout: PRIVATE_TEST_OUTPUT", file=sys.stderr)
         sys.exit(1)
     print("[colab] Session READY.")
 elif verb == "stop":
@@ -108,9 +135,9 @@ class CliTests(unittest.TestCase):
         # Never fall back to an installed Colab CLI, even if the fake is missing.
         return dict(os.environ, PATH=str(self.root), TEST_MODE=mode)
 
-    def invoke(self, mode, code=0):
+    def invoke(self, mode, code=0, extra=()):
         self.path.write_text(json.dumps(self.cfg))
-        proc = subprocess.run(self.command("start", "--config", str(self.path)),
+        proc = subprocess.run(self.command("start", "--config", str(self.path), *extra),
                               env=self.environment(mode), capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, code, (proc.stdout, proc.stderr))
         self.assertNotIn("PRIVATE_TEST_OUTPUT", proc.stdout + proc.stderr)
@@ -128,6 +155,18 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.calls("new"), [["new", "-s", winner["session"],
                                               "--gpu", "A100", "--high-mem"]])
         self.assertEqual(self.calls("stop"), [])
+
+    def test_order_flag_overrides_policy_for_preview_and_start(self):
+        proc = subprocess.run([sys.executable, "-B", str(ENTRY.with_name("poll.py")),
+                               "--order", "t4,l4"], env=self.environment("success"),
+                              check=True, capture_output=True, text=True, timeout=3)
+        preview = json.loads(proc.stdout)
+        self.assertEqual([(s["slot"], s["route"], s["gpu"]) for s in preview["slots"]],
+                         [(0, "t4", "T4"), (1, "l4", "L4")])
+        self.assertFalse(self.directory.exists())
+        winner = self.invoke("success", extra=("--order", "t4"))["winner"]
+        self.assertEqual((winner["slot"], winner["route"]), (0, "t4"))
+        self.assertEqual(self.calls("new"), [["new", "-s", winner["session"], "--gpu", "T4"]])
 
     def test_preview_resolves_custom_slots_without_running_colab(self):
         self.cfg["policy"].update(order=["l4", "a100-std", "l4"], parallel=2)
@@ -165,8 +204,25 @@ class CliTests(unittest.TestCase):
                     self.assertNotIn("Traceback", proc.stderr)
                     self.assertFalse(self.directory.exists())
 
+    def test_summary_reports_corrupt_state_without_traceback(self):
+        bad = self.root / "bad-state.json"
+        bad.write_text("{")
+        proc = subprocess.run([sys.executable, "-B", str(ENTRY.with_name("poll.py")),
+                               "--summary", str(bad)], env=self.environment("success"),
+                              capture_output=True, text=True, timeout=3)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("Invalid run state", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_cancel_missing_directory_reports_error_without_traceback(self):
+        proc = subprocess.run(self.command("cancel"), env=self.environment("success"),
+                              capture_output=True, text=True, timeout=3)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("Run directory does not exist", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
     def test_replay_reports_a_trace_that_does_not_match_the_policy(self):
-        self.cfg["policy"].update(order=["l4", "a100-std", "l4"], parallel=2)
+        self.cfg["policy"].update(order=["l4", "a100-std"], parallel=2)
         self.path.write_text(json.dumps(self.cfg))
         proc = subprocess.run([sys.executable, "-B", str(ENTRY.with_name("poll.py")),
                                "--config", str(self.path), "--replay", str(SKILL / "example.json")],
@@ -194,15 +250,40 @@ class CliTests(unittest.TestCase):
         attempt, = summary["attempts"]
         self.assertEqual((attempt["http_status"], attempt["result"]), (503, "transient"))
         self.assertGreaterEqual(attempt["request_s"], 0)
-        self.assertGreaterEqual(attempt["lookup_s"], 0)
+        self.assertIsNone(attempt["lookup_s"])
         self.assertLessEqual(summary["inventory_s"], summary["first_start_s"])
         self.assertEqual(len(self.calls("new")), 1)
+        # Initial inventory + one final inventory check after drain; no per-503 lookup.
+        self.assertEqual(len(self.calls("sessions")), 2)
+
+    def test_stderr_warnings_do_not_break_inventory(self):
+        self.cfg["policy"]["order"] = ["l4"]
+        report = self.invoke("stderr-warning", 0)
+        self.assertEqual(report["winner"]["endpoint"], "ep1")
+        self.assertEqual(report["review"], [])
+
+    def test_missing_oauth_eof_is_fatal_not_review(self):
+        self.cfg["policy"]["order"] = ["l4"]
+        report = self.invoke("auth-eof", 1)
+        self.assertEqual(report["stop"], "fatal")
+        self.assertEqual(report["review"], [])
+        self.assertIsNone(report["winner"])
+
+    def test_concurrent_win_with_sibling_refused_or_transient_exits_cleanly(self):
+        for mode in ("race-with-refused", "race-with-transient"):
+            with self.subTest(mode=mode):
+                self.directory = self.root / mode
+                self.cfg["policy"].update(order=["l4", "a100-std"], parallel=2)
+                report = self.invoke(mode, 0)
+                self.assertEqual(report["winner"]["endpoint"], "ep1")
+                self.assertEqual(report["review"], [])
+                self.assertEqual(report["stop"], "winner")
+                self.assertEqual(self.calls("stop"), [])
 
     def test_refusal_and_throttle_keep_http_status(self):
         policy = self.cfg["policy"]
-        for mode, status, result, delay in (("refused", 412, "refused", None),
-                                             ("throttle", 429, "throttle", None),
-                                             ("throttle-delay", 429, "throttle", 300)):
+        for mode, status, result in (("refused", 412, "refused"),
+                                     ("throttle", 429, "throttle")):
             with self.subTest(mode=mode):
                 self.directory = self.root / mode
                 limit = result + "_limit"
@@ -210,7 +291,6 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(self.invoke(mode, 1)["stop"], limit)
                 row, = self.summary()["attempts"]
                 self.assertEqual((row["http_status"], row["result"]), (status, result))
-                self.assertEqual(row.get("retry_after_s"), delay)
                 self.assertEqual(row["backoff_skipped"], limit)
 
     def test_first_reply_wins_late_session_released(self):
@@ -227,7 +307,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(summary["released"], [1])
 
     def test_one_coordinator_owns_six_concurrent_cli_processes(self):
-        self.cfg["policy"].update(same_route_gap_s=1, deadline_s=24)
+        self.cfg["policy"].update(order=["g4", "a100-hm", "l4", "a100-std", "g4", "l4"],
+                                  parallel=6, same_route_gap_s=1, deadline_s=24)
         self.path.write_text(json.dumps(self.cfg))
         with subprocess.Popen(self.command("start", "--config", str(self.path)),
                               env=self.environment("six"), stdout=subprocess.PIPE, text=True) as coordinator:

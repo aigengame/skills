@@ -22,25 +22,25 @@ async def cli(path, *args, timeout=30):
         proc = await asyncio.create_subprocess_exec(
             "colab", "--config", str(path), *args,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT, env=env, start_new_session=True,
+            stderr=asyncio.subprocess.PIPE, env=env, start_new_session=True,
         )
         try:
-            output, _ = await asyncio.wait_for(proc.communicate(), timeout)
+            out, err = await asyncio.wait_for(proc.communicate(), timeout)
         except asyncio.TimeoutError:
             if proc.returncode is None:
                 try:
-                    proc.kill()
-                except ProcessLookupError:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
                     pass
             await proc.wait()
-            return None, ""
-        return proc.returncode, output.decode(errors="replace")
+            return None, "", ""
+        return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
     except OSError:
-        return None, ""
+        return None, "", ""
 
 
 def inventory(code, text):
-    """Read named and [?] server assignments. Fail closed on unknown output."""
+    """Read named and [?] server assignments from stdout. Fail closed on unknown output."""
     if code != 0:
         return None
     notices = ("[colab] Pruned ", "[colab] Notice: ", "[colab] A new version of Colab CLI",
@@ -59,15 +59,17 @@ def inventory(code, text):
 
 
 async def sessions(path):
-    return inventory(*await cli(path, "sessions"))
+    code, out, _ = await cli(path, "sessions")
+    return inventory(code, out)
 
 
-def classify(code, text):
+def classify(code, out, err=""):
     """Return only the outcome and status. CLI 0.8.1 translates some HTTP errors."""
-    if code == 0 and "[colab] Session READY." in text.splitlines():
+    if code == 0 and "[colab] Session READY." in out.splitlines():
         return "ready", None
     if code in (None, 0):
         return "uncertain", None
+    text = f"{out}\n{err}" if err else out
     match = re.search(r"\bHTTP ([45]\d\d)\b", text)
     status = int(match[1]) if match else None
     if "Allocation refused (precondition failed)" in text or status == 412:
@@ -79,8 +81,15 @@ def classify(code, text):
     if "Too Many Requests" in text or status == 429:
         return "throttle", 429
     if status in (401, 403) or re.search(
-            r"Unauthorized|Forbidden|invalid_grant|No such option|Invalid value|insufficient compute units",
+            r"Unauthorized|Forbidden|invalid_grant|No such option|Invalid value|"
+            r"insufficient compute units|To authorize colab-cli|"
+            r"Enter the authorization code|EOFError",
             text, re.I):
+        if status is None:
+            if re.search(r"\bUnauthorized\b", text, re.I):
+                status = 401
+            elif re.search(r"\bForbidden\b", text, re.I):
+                status = 403
         return "fatal", status
     return "uncertain", status
 
@@ -99,6 +108,10 @@ class Coordinator:
 
     def elapsed(self):
         return round(time.monotonic() - self.start, 3)
+
+    def check_cancel(self, t):
+        if self.cancelled or (self.directory / "cancel").exists():
+            self.race.freeze(t, "user")
 
     def save(self, done=False):
         r = self.race
@@ -119,15 +132,11 @@ class Coordinator:
         if route["high_mem"]:
             args.append("--high-mem")
         started = self.elapsed()
-        code, text = await cli(job["config"], *args, timeout=150)
+        code, out, err = await cli(job["config"], *args, timeout=150)
         received = self.elapsed()
-        kind, status = classify(code, text)
+        kind, status = classify(code, out, err)
         event = dict(attempt=n, result=kind, http_status=status,
                      request_s=round(received - started, 3))
-        if kind == "throttle":
-            retry = re.search(r"(?im)^Retry-After:\s*(\d+)\s*$", text)
-            if retry:
-                event["retry_after_s"] = int(retry[1])
         self.results.put_nowait((received, event))
 
     def launch(self, grant):
@@ -145,10 +154,9 @@ class Coordinator:
         path, endpoint = job["config"], job["endpoint"]
         current = await sessions(path)
         if (current is None or current.get(endpoint) != job["session"]
-                or endpoint in self.race.baseline or self.race.owned.get(endpoint) != n
-                or n == self.race.winner):
+                or not self.race.can_release(endpoint, n)):
             return False
-        code, _ = await cli(path, "stop", "-s", endpoint)
+        code, _, _ = await cli(path, "stop", "-s", endpoint)
         after = await sessions(path)
         return code == 0 and after is not None and endpoint not in after
 
@@ -156,7 +164,7 @@ class Coordinator:
         r = self.race
         n, kind = event["attempt"], event["result"]
         job = self.jobs[n]
-        if not event.get("owned") and kind in ("ready", "uncertain", "transient", "refused"):
+        if not event.get("owned") and kind in ("ready", "uncertain"):
             lookup = self.elapsed()
             rows = await sessions(job["config"])
             confirmed = self.elapsed()
@@ -169,32 +177,39 @@ class Coordinator:
                     # lookup must reach the winner and deadline checks first.
                     self.results.put_nowait((confirmed, event))
                     return
-            elif kind in ("transient", "refused"):
-                clean = rows is not None and not (
-                    set(rows) - r.baseline - set(r.owned)
-                )
-                if not clean:
-                    event["result"] = "uncertain"
-                else:
-                    event["reconciled"] = True
+        job["result"] = event["result"]
         if event.get("owned"):
             job.update(endpoint=event["endpoint"], received_s=t)
-        if self.cancelled or (self.directory / "cancel").exists():
-            r.freeze(t, "user")
-        if t >= r.p["deadline_s"]:
+        self.check_cancel(t)
+        if r.is_expired(t):
             r.freeze(t, "deadline")
-        r.event(t, event)
-        if r.winner == n:
+        decision = r.event(t, event)
+        if decision == "keep":
             job["verified_s"] = self.elapsed()
         report = self.save()
-        if r.winner == n:
+        if decision == "keep":
             print(json.dumps(report), flush=True)
-        if r.log[-1]["action"] == "release_intent":
+        if decision == "release_intent":
             if await self.release(n):
                 self.released.append(n)
             else:
-                r.review.append(n)
+                r.flag_review(n)
             self.save()
+
+    async def reconcile_final(self):
+        """Verify once after drain that no unowned server session appeared during the run."""
+        r = self.race
+        if r.starts == 0 or r.stop_reason == "inventory_failed":
+            return
+        if all(job.get("result") in ("fatal", "rejected") for job in self.jobs.values()):
+            return
+        final_rows = await sessions(self.directory / "inventory.json")
+        unknown = None if final_rows is None else set(final_rows) - r.baseline - set(r.owned)
+        if unknown is None or unknown:
+            owned_attempts = set(r.owned.values())
+            unowned = [n for n, job in sorted(self.jobs.items())
+                       if n not in owned_attempts and job.get("result") not in ("fatal", "rejected")]
+            r.record_final_inventory(self.elapsed(), ok=False, unowned_attempts=unowned)
 
     async def run(self):
         self.results = asyncio.Queue()
@@ -205,11 +220,10 @@ class Coordinator:
         if base is None:
             r.freeze(self.elapsed(), "inventory_failed")
         else:
-            r.baseline = set(base)
+            r.set_baseline(base)
         self.save()
         while not r.stop_reason or r.active:
-            if self.cancelled or (self.directory / "cancel").exists():
-                r.freeze(self.elapsed(), "user")
+            self.check_cancel(self.elapsed())
             if not self.results.empty():
                 await self.receive(*self.results.get_nowait())
                 continue
@@ -223,8 +237,9 @@ class Coordinator:
             except asyncio.TimeoutError:
                 continue
             await self.receive(*item)
+        await self.reconcile_final()
         print(json.dumps(self.save(done=True)), flush=True)
-        return 2 if r.review else (0 if r.winner else 1)
+        return 2 if r.needs_review else (0 if r.winner else 1)
 
 
 def main():
@@ -232,14 +247,17 @@ def main():
     subs = parser.add_subparsers(dest="command", required=True)
     start = subs.add_parser("start", help="Start a live, potentially billable run")
     start.add_argument("--config", type=Path, default=DEFAULT)
+    start.add_argument("--order", help="Comma-separated route names overriding policy.order")
     for sub in (start, subs.add_parser("cancel", help="Stop new starts and let pending requests finish")):
         sub.add_argument("--run-dir", required=True, type=Path)
     args = parser.parse_args()
     directory = args.run_dir.absolute()
     if args.command == "cancel":
+        if not directory.is_dir():
+            parser.error(f"Run directory does not exist: {directory}")
         (directory / "cancel").touch()
         return 0
-    controller = Coordinator(directory, load_race(args.config, parser))
+    controller = Coordinator(directory, load_race(args.config, parser, order=args.order))
 
     def cancel(*_):
         controller.cancelled = True

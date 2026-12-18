@@ -15,6 +15,14 @@ def positive(x):
     return type(x) is int and x > 0
 
 
+def parse_order_override(value):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("order must be a nonempty comma-separated list of route names")
+    return [part.strip() for part in value.split(",")]
+
+
 def parse(config):
     routes, p = config["routes"], config["policy"]
     if not isinstance(routes, dict) or not isinstance(p, dict):
@@ -56,14 +64,45 @@ class Race:
         self.rng = Random(seed)
         self.baseline = set()
         self.active, self.owned, self.log = {}, {}, []
+        self.attempt_started = {}
         self.last_start = {}
         self.closed = False
         self.unbound_first = False
         self.blocked, self.review = set(), []
         self.cooldown, self.route_failures = Counter(), Counter()
         self.global_failures = Counter()
+        self.route_wave_t, self.global_wave_t = {}, {}
+        self.final_inventory_ok = True
         self.stop_reason = self.winner = None
         self.starts = self.next_start = 0
+
+    @property
+    def needs_review(self):
+        return bool(self.review) or not self.final_inventory_ok
+
+    def set_baseline(self, endpoints):
+        self.baseline = set(endpoints)
+
+    def is_expired(self, t):
+        return t >= self.p["deadline_s"]
+
+    def can_release(self, endpoint, attempt):
+        return (endpoint not in self.baseline
+                and self.owned.get(endpoint) == attempt
+                and attempt != self.winner)
+
+    def flag_review(self, attempt):
+        if attempt not in self.review:
+            self.review.append(attempt)
+
+    def record_final_inventory(self, t, ok, unowned_attempts=()):
+        if ok:
+            return
+        self.final_inventory_ok = False
+        attempts = list(unowned_attempts)
+        self.emit(t, "final_inventory_review", attempts=attempts)
+        for attempt in attempts:
+            self.flag_review(attempt)
 
     def emit(self, t, action, **data):
         self.log.append(dict(t=t, action=action, **data))
@@ -76,7 +115,7 @@ class Race:
             self.emit(t, "cancel_polling", reason=reason, drain=list(self.active))
 
     def dispatch(self, t):
-        if t >= self.p["deadline_s"]:
+        if self.is_expired(t):
             self.freeze(t, "deadline")
         if self.stop_reason:
             return
@@ -99,6 +138,7 @@ class Race:
                 continue
             self.starts += 1
             self.active[self.starts] = slot
+            self.attempt_started[self.starts] = t
             self.last_start[route] = t
             self.next_start = t + self.p["start_gap_s"]
             self.emit(t, "start", attempt=self.starts, slot=slot, route=route)
@@ -115,12 +155,13 @@ class Race:
         kind = e["result"]
         if kind == "cancel":
             self.freeze(t, "user")
-            return
+            return None
         attempt = e["attempt"]
         if not positive(attempt) or attempt not in self.active:
             raise ValueError("Expected one terminal result per issued attempt")
         route = self.slots[self.active.pop(attempt)]
-        metrics = {key: e[key] for key in ("http_status", "request_s", "lookup_s", "retry_after_s")
+        started = self.attempt_started.pop(attempt)
+        metrics = {key: e[key] for key in ("http_status", "request_s", "lookup_s")
                    if key in e}
         self.emit(t, "result", attempt=attempt, result=kind, **metrics)
         if kind == "ready":
@@ -128,50 +169,70 @@ class Race:
             endpoint = e.get("endpoint")
             if (not isinstance(endpoint, str) or not endpoint.strip() or endpoint in self.baseline
                     or e.get("owned") is not True):
-                self.review.append(attempt)
+                self.flag_review(attempt)
                 self.unbound_first = self.winner is None and not self.closed
                 self.freeze(t, "ownership_unknown")
-            elif endpoint in self.owned:
+                return "review"
+            if endpoint in self.owned:
                 self.emit(t, "duplicate_endpoint", attempt=attempt)
-            elif self.unbound_first and not self.closed:
-                self.review.append(attempt)  # Do not displace an unconfirmed first receipt.
-            else:
-                self.owned[endpoint] = attempt
-                if self.winner is None and not self.closed:
-                    self.winner = attempt
-                    self.freeze(t, "winner")
-                    self.emit(t, "keep", attempt=attempt)
-                else:
-                    self.emit(t, "release_intent", attempt=attempt)
-        elif kind == "uncertain" or (kind == "transient" and e.get("reconciled") is not True):
-            self.review.append(attempt)
+                return "duplicate_endpoint"
+            if self.unbound_first and not self.closed:
+                self.flag_review(attempt)  # Do not displace an unconfirmed first receipt.
+                return "review"
+            self.owned[endpoint] = attempt
+            if self.winner is None and not self.closed:
+                self.winner = attempt
+                self.freeze(t, "winner")
+                self.emit(t, "keep", attempt=attempt)
+                return "keep"
+            self.emit(t, "release_intent", attempt=attempt)
+            return "release_intent"
+        if kind == "uncertain" or (kind == "transient" and e.get("reconciled") is False):
+            self.flag_review(attempt)
             self.freeze(t, "reconcile_required")
-        elif kind == "fatal":
+            return "review"
+        if kind == "fatal":
             self.freeze(t, "fatal")
-        elif kind == "rejected":
+            return "fatal"
+        if kind == "rejected":
             self.blocked.add(route)
-        elif kind in ("transient", "refused", "throttle"):
-            if not self.stop_reason and kind != "transient":
-                limit = kind + "_limit"
-                self.global_failures[kind] += 1
-                if self.global_failures[kind] >= self.p[limit]:
-                    self.freeze(t, limit)
+            return "rejected"
+        if kind in ("transient", "refused", "throttle"):
+            same_wave = False
+            if kind == "transient":
+                same_wave = route in self.route_wave_t and started <= self.route_wave_t[route]
+            elif not self.stop_reason:
+                same_wave = kind in self.global_wave_t and started <= self.global_wave_t[kind]
+                if not same_wave:
+                    limit = kind + "_limit"
+                    self.global_failures[kind] += 1
+                    self.global_wave_t[kind] = t
+                    if self.global_failures[kind] >= self.p[limit]:
+                        self.freeze(t, limit)
             if self.stop_reason or self.starts >= self.p["max_starts"]:
                 self.emit(t, "backoff_skipped", attempt=attempt, reason=self.stop_reason or "budget")
-                return
-            self.backoff(t, route, kind, e.get("retry_after_s", 0))
-        else:
-            raise ValueError("Unknown event")
+                return None
+            self.backoff(t, attempt, route, kind, same_wave)
+            return None
+        raise ValueError("Unknown event")
 
-    def backoff(self, t, route, kind, retry_after):
+    def backoff(self, t, attempt, route, kind, same_wave):
         if kind == "transient":
-            self.route_failures[route] += 1
+            if same_wave and self.cooldown[route] > t:
+                self.emit(t, "backoff_skipped", attempt=attempt, reason="same_wave")
+                return
+            if not same_wave:
+                self.route_failures[route] += 1
+                self.route_wave_t[route] = t
             until = t + self.delay("route_wait_s", self.route_failures[route])
             self.cooldown[route] = max(self.cooldown[route], until)
             self.emit(t, "route_wait", route=route, until=self.cooldown[route])
         else:
+            if same_wave and self.next_start > t:
+                self.emit(t, "backoff_skipped", attempt=attempt, reason="same_wave")
+                return
             pause = self.delay(kind + "_wait_s", self.global_failures[kind])
-            self.next_start = max(self.next_start, t + max(pause, retry_after))
+            self.next_start = max(self.next_start, t + pause)
             self.emit(t, "global_wait", until=self.next_start)
 
 
@@ -185,8 +246,6 @@ def summarize(state):
         elif e["action"] == "result":
             attempts[n].update(result=e["result"], result_s=e["t"], http_status=e.get("http_status"),
                                request_s=e.get("request_s"), lookup_s=e.get("lookup_s"))
-            if "retry_after_s" in e:
-                attempts[n]["retry_after_s"] = e["retry_after_s"]
         elif e["action"] == "backoff_skipped":
             attempts[n]["backoff_skipped"] = e["reason"]
     winner = state["winner"]
@@ -201,23 +260,28 @@ def summarize(state):
                 attempts=list(attempts.values()))
 
 
-def load_race(path, parser, seed=None):
+def load_race(path, parser, seed=None, order=None):
     """Validate the same configuration before preview, replay or allocation."""
     try:
-        return Race(json.loads(path.read_text()), seed=seed)
+        config = json.loads(path.read_text())
+        if order is not None:
+            if not isinstance(config, dict) or not isinstance(config.get("policy"), dict):
+                raise ValueError("routes and policy must be objects")
+            config["policy"] = dict(config["policy"], order=parse_order_override(order))
+        return Race(config, seed=seed)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.error(f"Invalid configuration: {exc}")
 
 
 def replay(race, trace):
-    race.baseline = set(trace.get("baseline", []))
+    race.set_baseline(trace.get("baseline", []))
     cursor = 0
     for t, events in groupby(trace["events"], key=lambda e: e["t"]):
         if type(t) is not int or t < cursor:
             raise ValueError("Events require nondecreasing whole seconds")
         for second in range(cursor, min(t, race.p["deadline_s"])):
             race.dispatch(second)
-        if t >= race.p["deadline_s"]:
+        if race.is_expired(t):
             race.freeze(race.p["deadline_s"], "deadline")
         for event in events:  # Receive all results before authorizing another start.
             race.event(t, event)
@@ -235,21 +299,25 @@ def replay(race, trace):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path, default=DEFAULT)
+    ap.add_argument("--order", help="Comma-separated route names overriding policy.order")
     inputs = ap.add_mutually_exclusive_group()
     inputs.add_argument("--replay", type=Path, help="Synthetic JSON event trace")
     inputs.add_argument("--summary", type=Path, help="Read a recorded state.json without contacting Colab")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     if args.summary:
-        state = json.loads(args.summary.read_text())
-        if "done" not in state or "events" not in state:
+        try:
+            state = json.loads(args.summary.read_text())
+        except (OSError, ValueError) as exc:
+            ap.error(f"Invalid run state: {exc}")
+        if not isinstance(state, dict) or "done" not in state or "events" not in state:
             ap.error("Expected a live or completed state.json. Use --replay for synthetic events.")
         try:
             data = summarize(state)
         except KeyError as exc:
             ap.error(f"Missing field in run state: {exc}")
     else:
-        race = load_race(args.config, ap, args.seed)
+        race = load_race(args.config, ap, args.seed, args.order)
         if args.replay:
             try:
                 trace = json.loads(args.replay.read_text())
