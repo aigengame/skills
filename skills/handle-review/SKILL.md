@@ -22,7 +22,9 @@ user outcome, approved acceptance criterion, a current public promise that exist
 or hard safety, integrity, or interoperability constraint. A probe, current behavior, review
 finding, or regression test can prove a fact without establishing that the current goal must
 support it. Code, tests, or documentation added by this PR are derived artifacts: they inherit
-standing only when they trace to an authority outside this PR, and cannot prove their own standing.
+standing only when they trace to authority independent of the proposed change and the review
+suggestion, and cannot prove their own standing. The designated owner can record an explicit
+decision in this PR, while a separate record that merely repeats the claim adds no authority.
 
 Protect correctness, existing working results, fast feedback, reversible changes, and long-term
 comprehensibility. Do not introduce disproportionate software entropy merely to close a review,
@@ -109,11 +111,10 @@ platform, mode, or lifecycle. Before generalizing, identify the approved outcome
 broader behavior.
 
 When a review counterexample targets a mechanism, test, or documentation promise introduced by this
-PR, trace past this PR to an external authority. Do this especially in a second review round on the
-same mechanism. Valid external authorities are the originating requirement, a current public promise
-from before this PR, a hard constraint, or an explicit owner decision:
+PR, trace it to independent authority as defined above. Do this especially in a second review round
+on the same mechanism:
 
-- If external authority requires that behavior, fix the defect cleanly.
+- If independent authority requires the affected behavior, evaluate the defect under Steps 4 and 5.
 - If the mechanism or promise traces only to an earlier draft in this PR (self-generated scope
   drift), do not harden it into a broader public contract. Compare retracting the claim, narrowing
   the scope, or moving checks to tests, or route it to **Decision Required** when an owner must
