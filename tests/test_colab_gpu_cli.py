@@ -1,5 +1,4 @@
 """Exercise the installed entry points against a private, offline CLI double."""
-from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -24,11 +23,6 @@ mode = os.environ["TEST_MODE"]
 with (root / "calls").open("a") as stream:
     stream.write(json.dumps([verb, *args]) + "\n")
 if verb == "sessions":
-    if mode == "prequeue" and config.name == "inventory.json":
-        end = time.monotonic() + 4
-        while not (root / "request-2").exists() and time.monotonic() < end:
-            time.sleep(0.03)
-        assert (root / "request-2").exists() and not (root / "vm-ep1").exists()
     if mode == "bad-inventory":
         print("unexpected format")
         sys.exit(0)
@@ -56,12 +50,17 @@ elif verb == "new":
         print("[colab] Backend rejected accelerator 'A100'.")
         sys.exit(1)
     if mode == "cancel":
-        (root / "cancel").touch()
+        end = time.monotonic() + 5
+        while not (root / "cancel").exists() and time.monotonic() < end:
+            time.sleep(0.03)
+        assert (root / "cancel").exists()
     if mode in ("race", "leak") and n == 1:
         end = time.monotonic() + 8
         while not (root / "vm-ep2").exists() and time.monotonic() < end:
             time.sleep(0.05)
         time.sleep(0.4)
+    if mode == "six":
+        (root / f"parent-{n}").write_text(str(os.getppid()))
     if mode == "six" and n < 6:
         end = time.monotonic() + 15
         while not (root / "vm-ep6").exists() and time.monotonic() < end:
@@ -110,7 +109,7 @@ class CliTests(unittest.TestCase):
 
     def invoke(self, mode, code=0):
         self.path.write_text(json.dumps(self.cfg))
-        proc = subprocess.run(self.command("start", "--config", str(self.path), "--local"),
+        proc = subprocess.run(self.command("start", "--config", str(self.path)),
                               env=self.environment(mode), capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, code, (proc.stdout, proc.stderr))
         self.assertNotIn("PRIVATE_TEST_OUTPUT", proc.stdout + proc.stderr)
@@ -120,25 +119,35 @@ class CliTests(unittest.TestCase):
         calls = (self.directory / "calls").read_text().splitlines()
         return [c for c in map(json.loads, calls) if c[0] == verb]
 
-    def test_real_worker_and_isolated_winner(self):
-        env = self.environment("prequeue")
-        self.path.write_text(json.dumps(self.cfg))
-        with ExitStack() as stack:
-            worker = stack.enter_context(subprocess.Popen(self.command("worker", "--id", "2"), env=env))
-            time.sleep(0.2)  # Let the worker reach the initially absent run directory.
-            self.assertFalse(self.directory.exists())
-            coordinator = stack.enter_context(subprocess.Popen(
-                self.command("start", "--config", str(self.path)), env=env, stdout=subprocess.PIPE, text=True))
-            out, _ = coordinator.communicate(timeout=6)
-            self.assertEqual(worker.wait(timeout=3), 0)
-        self.assertEqual(coordinator.returncode, 0, out)
-        report = json.loads(out.splitlines()[-1])
-        winner = report["winner"]
-        self.assertEqual(winner["worker"], 2)
+    def test_single_high_memory_slot(self):
+        self.cfg["policy"]["order"] = ["a100-hm"]
+        winner = self.invoke("success")["winner"]
+        self.assertEqual((winner["slot"], winner["route"]), (0, "a100-hm"))
         self.assertTrue(Path(winner["config"]).exists())
         self.assertEqual(self.calls("new"), [["new", "-s", winner["session"],
                                               "--gpu", "A100", "--high-mem"]])
         self.assertEqual(self.calls("stop"), [])
+
+    def test_preview_resolves_custom_slots_without_running_colab(self):
+        self.cfg["policy"].update(order=["l4", "a100-std", "l4"], parallel=2)
+        self.path.write_text(json.dumps(self.cfg))
+        proc = subprocess.run([sys.executable, "-B", str(ENTRY.with_name("poll.py")),
+                               "--config", str(self.path)], env=self.environment("success"),
+                              check=True, capture_output=True, text=True, timeout=3)
+        preview = json.loads(proc.stdout)
+        self.assertEqual(preview["policy"]["parallel"], 2)
+        self.assertEqual([(s["slot"], s["route"], s["gpu"]) for s in preview["slots"]],
+                         [(0, "l4", "L4"), (1, "a100-std", "A100"), (2, "l4", "L4")])
+        self.assertFalse(self.directory.exists())
+
+    def test_invalid_order_fails_before_inventory(self):
+        self.cfg["policy"]["order"] = [0, 2, 4, 3, 1, 5]
+        self.path.write_text(json.dumps(self.cfg))
+        proc = subprocess.run(self.command("start", "--config", str(self.path)),
+                              env=self.environment("success"), capture_output=True, text=True, timeout=3)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("policy.order", proc.stderr)
+        self.assertFalse(self.directory.exists())
 
     def summary(self):
         state = self.directory / "state.json"
@@ -154,7 +163,7 @@ class CliTests(unittest.TestCase):
         self.cfg["policy"]["max_starts"] = 1
         self.invoke("transient", 1)
         summary = self.summary()
-        self.assertEqual(summary["mode"], "local")
+        self.assertEqual(summary["attempts"][0]["slot"], 0)
         self.assertEqual(summary["starts"], 1)
         attempt, = summary["attempts"]
         self.assertEqual((attempt["http_status"], attempt["result"]), (503, "transient"))
@@ -186,32 +195,29 @@ class CliTests(unittest.TestCase):
         self.assertLess(summary["winner"]["verified_s"], summary["finished_s"])
         self.assertEqual(summary["released"], [1])
 
-    def test_six_worker_processes_keep_one_session(self):
-        env = self.environment("six")
+    def test_one_coordinator_owns_six_concurrent_cli_processes(self):
         self.cfg["policy"].update(same_route_gap_s=1, deadline_s=24)
         self.path.write_text(json.dumps(self.cfg))
-        with ExitStack() as stack:
-            coordinator = stack.enter_context(subprocess.Popen(
-                self.command("start", "--config", str(self.path)),
-                env=env, stdout=subprocess.PIPE, text=True))
-            end = time.monotonic() + 5
-            while not (self.directory / "state.json").exists() and time.monotonic() < end:
-                time.sleep(0.05)
-            workers = [stack.enter_context(subprocess.Popen(
-                self.command("worker", "--id", str(i)), env=env)) for i in range(6)]
+        with subprocess.Popen(self.command("start", "--config", str(self.path)),
+                              env=self.environment("six"), stdout=subprocess.PIPE, text=True) as coordinator:
             out, _ = coordinator.communicate(timeout=30)
-            for proc in workers:
-                self.assertEqual(proc.wait(timeout=3), 0)
+        for n in range(1, 7):
+            self.assertEqual((self.directory / f"parent-{n}").read_text(), str(coordinator.pid))
         handoff, report = map(json.loads, out.splitlines())
         self.assertFalse(handoff["done"])
         self.assertEqual(handoff["winner"], report["winner"])
         self.assertEqual(len(handoff["pending"]), 5)
         self.assertTrue(report["done"])
-        self.assertEqual(report["mode"], "agents")
+        state = json.loads((self.directory / "state.json").read_text())
+        self.assertNotIn("mode", report)
+        self.assertNotIn("workers", state)
+        self.assertNotIn("worker", report["winner"])
+        self.assertFalse(list(self.directory.glob("request-*")))
+        self.assertFalse((self.directory / "stop").exists())
         self.assertEqual(coordinator.returncode, 0, out)
         self.assertEqual(report["winner"]["endpoint"], "ep6")
         self.assertEqual(sorted(report["released"]), [1, 2, 3, 4, 5])
-        self.assertCountEqual([c[4] for c in self.calls("new")], ["G4", "A100", "L4"] * 2)
+        self.assertEqual([c[4] for c in self.calls("new")], ["G4", "A100", "L4", "A100", "G4", "L4"])
         self.assertEqual([p.name for p in self.directory.glob("vm-*")], ["vm-ep6"])
 
     def test_unverified_release_is_reported(self):
@@ -231,8 +237,27 @@ class CliTests(unittest.TestCase):
         self.assertIsNone(report["winner"])
         self.assertFalse(self.calls("stop"))
 
+    def test_removed_entry_points_fail_before_allocating(self):
+        for cmd in (self.command("worker", "--id", "0"), self.command("start", "--local")):
+            with self.subTest(cmd=cmd):
+                proc = subprocess.run(cmd, env=self.environment("success"), capture_output=True, timeout=3)
+                self.assertEqual(proc.returncode, 2)
+                self.assertFalse(self.directory.exists())
+
     def test_cancel_inflight(self):
-        report = self.invoke("cancel", 1)
+        env = self.environment("cancel")
+        with subprocess.Popen(self.command("start"), env=env,
+                              stdout=subprocess.PIPE, text=True) as coordinator:
+            end = time.monotonic() + 4
+            while time.monotonic() < end:
+                if (self.directory / "calls").exists() and self.calls("new"):
+                    break
+                time.sleep(0.03)
+            subprocess.run(self.command("cancel"), env=env, check=True, timeout=3)
+            out, _ = coordinator.communicate(timeout=6)
+        self.assertEqual(coordinator.returncode, 1)
+        report = json.loads(out.splitlines()[-1])
+        self.assertEqual((report["stop"], report["starts"]), ("user", 1))
         self.assertIsNone(report["winner"])
         self.assertEqual(report["released"], [1])
 
@@ -258,6 +283,6 @@ class CliTests(unittest.TestCase):
 
     def test_disabled_shape_exits(self):
         self.cfg["routes"] = {"a100-hm": self.cfg["routes"]["a100-hm"]}
-        self.cfg["policy"]["order"] = [2]
+        self.cfg["policy"]["order"] = ["a100-hm"]
         self.assertEqual(self.invoke("rejected", 1)["stop"], "no_route")
         self.assertEqual(len(self.calls("new")), 1)

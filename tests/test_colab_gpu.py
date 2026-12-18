@@ -30,15 +30,33 @@ class PolicyTests(unittest.TestCase):
     def run_trace(self, *events, **args):
         return replay(self.cfg, dict(events=events, **args))
 
-    def test_six_workers_and_stagger(self):
+    def test_default_slots_and_stagger(self):
         result = self.run_trace(end_s=45)
-        self.assertEqual([(e["worker"], e["t"]) for e in actions(result, "start")],
-                         [(0, 0), (2, 2), (4, 4), (3, 6), (1, 8), (5, 10)])
+        self.assertEqual([(e["slot"], e["route"], e["t"]) for e in actions(result, "start")],
+                         [(0, "g4", 0), (1, "a100-hm", 2), (2, "l4", 4),
+                          (3, "a100-std", 6), (4, "g4", 8), (5, "l4", 10)])
         self.assertEqual(len(result["pending"]), 6)
+
+    def test_repeated_routes_have_independent_slots_and_shared_spacing(self):
+        self.cfg["policy"]["order"] = ["l4", "l4"]
+        result = self.run_trace(event(9, 1, "transient", reconciled=True), end_s=60)
+        starts = actions(result, "start")
+        self.assertEqual([e["slot"] for e in starts], [0, 1, 0])
+        self.assertEqual([e["t"] for e in starts[:2]], [0, 6])
+        self.assertGreaterEqual(starts[2]["t"], actions(result, "route_wait")[0]["until"])
+
+    def test_rejected_route_disables_all_its_slots(self):
+        self.cfg["policy"]["order"] = ["g4", "g4", "l4"]
+        result = self.run_trace(event(1, 1, "rejected"), event(3, 2, "rejected"))
+        self.assertEqual(result["stop"], "no_route")
+        self.assertEqual([e["route"] for e in actions(result, "start")], ["g4", "l4"])
 
     def test_inflight_cap(self):
         self.cfg["policy"]["parallel"] = 2
         self.assertEqual(self.run_trace(end_s=100)["starts"], 2)
+        result = self.run_trace(event(5, 1, "transient", reconciled=True), end_s=100)
+        self.assertEqual(result["pending"], [2, 3])
+        self.assertEqual([e["route"] for e in actions(result, "start")], ["g4", "a100-hm", "l4"])
 
     def test_zero_probe_and_smaller_vram_both_win(self):
         for extra in ({}, {"vram_mib": 40960}, {"vram_mib": 0}):
@@ -91,17 +109,18 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(r["pending"])
 
     def test_summary_of_recorded_fractional_times_does_not_reschedule(self):
-        record = dict(starts=1, winner=dict(route="l4", worker=4, received_s=27.961,
-                                            session="PRIVATE", config="PRIVATE", endpoint="PRIVATE"),
+        record = dict(starts=1, inventory_s=1.701,
+                      winner=dict(route="l4", slot=2, received_s=27.961, verified_s=28.303,
+                                  session="PRIVATE", config="PRIVATE", endpoint="PRIVATE"),
                       done=True, stop="winner", elapsed_s=51.429, pending=[], released=[], review=[],
-                      events=[dict(t=24.287, action="start", attempt=1, route="l4", worker=4),
+                      events=[dict(t=24.287, action="start", attempt=1, route="l4", slot=2),
                               dict(t=27.961, action="result", attempt=1, result="ready"),
                               dict(t=27.961, action="keep", attempt=1)])
         report = summarize(record)
         self.assertNotIn("PRIVATE", json.dumps(report))
         self.assertEqual(report["first_start_s"], 24.287)
         self.assertEqual(report["winner"]["received_s"], 27.961)
-        self.assertIsNone(report["winner"]["verified_s"])
+        self.assertEqual(report["winner"]["verified_s"], 28.303)
         self.assertEqual(report["finished_s"], 51.429)
         self.assertEqual(report["attempts"][0]["result_s"], 27.961)
         self.assertIsNone(report["attempts"][0]["http_status"])
@@ -132,8 +151,19 @@ class PolicyTests(unittest.TestCase):
         r = self.run_trace(event(1, 1, "transient", reconciled=True), end_s=100)
         self.assertEqual((r["starts"], r["stop"]), (1, "budget"))
 
-    def test_invalid_or_duplicate_worker(self):
-        self.cfg["routes"]["l4"]["workers"] = [1]
+    def test_order_requires_known_route_names(self):
+        for order in ([], [0, 2], ["missing"], ["g4", False], "l4"):
+            self.cfg["policy"]["order"] = order
+            with self.subTest(order=order), self.assertRaises(ValueError):
+                Race(self.cfg)
+
+    def test_routes_accept_only_gpu_and_high_mem(self):
+        self.cfg["routes"]["l4"]["workers"] = [0]
+        with self.assertRaises(ValueError):
+            Race(self.cfg)
+
+    def test_duplicate_shapes_cannot_bypass_cooldown(self):
+        self.cfg["routes"]["other"] = dict(self.cfg["routes"]["g4"])
         with self.assertRaises(ValueError):
             Race(self.cfg)
 

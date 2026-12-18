@@ -1,28 +1,12 @@
 {
   "routes": {
-    "g4": {
-      "gpu": "G4",
-      "high_mem": false,
-      "workers": [0, 1]
-    },
-    "a100-hm": {
-      "gpu": "A100",
-      "high_mem": true,
-      "workers": [2]
-    },
-    "a100-std": {
-      "gpu": "A100",
-      "high_mem": false,
-      "workers": [3]
-    },
-    "l4": {
-      "gpu": "L4",
-      "high_mem": false,
-      "workers": [4, 5]
-    }
+    "g4":       {"gpu": "G4",   "high_mem": false},
+    "a100-hm":  {"gpu": "A100", "high_mem": true},
+    "a100-std": {"gpu": "A100", "high_mem": false},
+    "l4":       {"gpu": "L4",   "high_mem": false}
   },
   "policy": {
-    "order": [0, 2, 4, 3, 1, 5],
+    "order": ["g4", "a100-hm", "l4", "a100-std", "g4", "l4"],
     "parallel": 6,
     "same_route_gap_s": 6,
     "start_gap_s": 2,

@@ -17,22 +17,21 @@ def positive(x):
 
 def parse(config):
     routes, p = config["routes"], config["policy"]
-    index, seen = {}, set()
+    seen = set()
     for key, route in routes.items():
+        if not key or not isinstance(route, dict) or set(route) != {"gpu", "high_mem"}:
+            raise ValueError("Each named route must contain only gpu and high_mem")
         spec = route["gpu"], route["high_mem"]
         if (not isinstance(spec[0], str) or not re.fullmatch("[A-Z][A-Z0-9]*", spec[0])
                 or type(spec[1]) is not bool):
             raise ValueError("Invalid GPU request")
-        if spec in seen or not route["workers"]:
-            raise ValueError("Duplicate request shape or missing workers")
+        if spec in seen:
+            raise ValueError("Duplicate request shape. Repeat its name in policy.order instead.")
         seen.add(spec)
-        for w in route["workers"]:
-            if type(w) is not int or w < 0 or w in index:
-                raise ValueError("Invalid or repeated worker ID")
-            index[w] = key
-    if (not index or any(type(w) is not int for w in p["order"])
-            or sorted(index) != sorted(p["order"])):
-        raise ValueError("Order must contain each worker exactly once")
+    order = p["order"]
+    if (not isinstance(order, list) or not order
+            or any(not isinstance(name, str) or name not in routes for name in order)):
+        raise ValueError("policy.order must be a nonempty list of known route names")
     for k in ("parallel", "start_gap_s", "same_route_gap_s", "deadline_s",
               "max_starts", "max_global_refusals"):
         if not positive(p[k]):
@@ -41,14 +40,14 @@ def parse(config):
         lo, hi, cap = p[k]
         if not all(map(positive, (lo, hi, cap))) or not lo <= hi <= cap:
             raise ValueError(k)
-    return index, p
+    return tuple(order), p
 
 
 class Race:
     """One local coordinator is the only writer. Times are elapsed seconds."""
     def __init__(self, config, baseline=(), seed=None):
-        self.route, self.p = parse(config)
-        self.queue = deque(self.p["order"])
+        self.slots, self.p = parse(config)
+        self.queue = deque(range(len(self.slots)))
         self.rng = Random(seed)
         self.baseline = set(baseline)
         self.active, self.owned, self.log = {}, {}, []
@@ -70,7 +69,7 @@ class Race:
             self.stop_reason = reason
             self.emit(t, "cancel_polling", reason=reason, drain=list(self.active))
 
-    def dispatch(self, t, available=None):
+    def dispatch(self, t):
         if t >= self.p["deadline_s"]:
             self.freeze(t, "deadline")
         if self.stop_reason:
@@ -79,26 +78,24 @@ class Race:
             if not self.active:
                 self.freeze(t, "budget")
             return
-        if self.blocked == set(self.route.values()):
+        if self.blocked == set(self.slots):
             return self.freeze(t, "no_route")
         if t < self.next_start or len(self.active) >= self.p["parallel"]:
             return
         busy = set(self.active.values())
         for _ in range(len(self.queue)):
-            worker = self.queue[0]
+            slot = self.queue[0]
             self.queue.rotate(-1)
-            if available is not None and worker not in available:
-                continue
-            route = self.route[worker]
-            if route in self.blocked or worker in busy or self.cooldown[route] > t:
+            route = self.slots[slot]
+            if route in self.blocked or slot in busy or self.cooldown[route] > t:
                 continue
             if route in self.last_start and t - self.last_start[route] < self.p["same_route_gap_s"]:
                 continue
             self.starts += 1
-            self.active[self.starts] = worker
+            self.active[self.starts] = slot
             self.last_start[route] = t
             self.next_start = t + self.p["start_gap_s"]
-            self.emit(t, "start", attempt=self.starts, worker=worker, route=route)
+            self.emit(t, "start", attempt=self.starts, slot=slot, route=route)
             return self.log[-1]
 
     def delay(self, key, n):
@@ -116,7 +113,7 @@ class Race:
         attempt = e["attempt"]
         if not positive(attempt) or attempt not in self.active:
             raise ValueError("Expected one terminal result per issued attempt")
-        route = self.route[self.active.pop(attempt)]
+        route = self.slots[self.active.pop(attempt)]
         metrics = {key: e[key] for key in ("http_status", "request_s", "lookup_s", "retry_after_s")
                    if key in e}
         self.emit(t, "result", attempt=attempt, result=kind, **metrics)
@@ -178,7 +175,7 @@ def summarize(state):
     for e in state["events"]:
         n = e.get("attempt")
         if e["action"] == "start":
-            attempts[n] = dict(attempt=n, worker=e["worker"], route=e["route"], start_s=e["t"])
+            attempts[n] = dict(attempt=n, slot=e["slot"], route=e["route"], start_s=e["t"])
         elif e["action"] == "result":
             attempts[n].update(result=e["result"], result_s=e["t"], http_status=e.get("http_status"),
                                request_s=e.get("request_s"), lookup_s=e.get("lookup_s"))
@@ -188,9 +185,9 @@ def summarize(state):
             attempts[n]["backoff_skipped"] = e["reason"]
     winner = state["winner"]
     if winner:
-        winner = {k: winner.get(k) for k in ("worker", "route", "received_s", "verified_s")}
+        winner = {k: winner[k] for k in ("slot", "route", "received_s", "verified_s")}
     first = next(iter(attempts.values()), {})
-    return dict(mode=state.get("mode"), inventory_s=state.get("inventory_s"),
+    return dict(inventory_s=state["inventory_s"],
                 first_start_s=first.get("start_s"), starts=state["starts"], winner=winner,
                 stop=state["stop"], done=state["done"], pending=state["pending"],
                 released=state["released"], review=state["review"],
@@ -233,7 +230,10 @@ def main():
         state = json.loads(args.summary.read_text())
         if "done" not in state or "events" not in state:
             ap.error("Expected a live or completed state.json. Use --replay for synthetic events.")
-        data = summarize(state)
+        try:
+            data = summarize(state)
+        except KeyError as exc:
+            ap.error(f"Missing field in run state: {exc}")
     else:
         config = json.loads(args.config.read_text())
         if args.replay:
@@ -242,9 +242,12 @@ def main():
                 ap.error("Use --summary for a recorded run")
             data = replay(config, trace, args.seed)
         else:
-            index, p = parse(config)
-            data = {"workers_in_priority_order": [{"worker": i, "route": index[i]}
-                                                  for i in p["order"]], "policy": p}
+            try:
+                slots, p = parse(config)
+            except (KeyError, ValueError) as exc:
+                ap.error(f"Invalid configuration: {exc}")
+            data = {"slots": [{"slot": i, "route": name, **config["routes"][name]}
+                              for i, name in enumerate(slots)], "policy": p}
     print(json.dumps(data, indent=2))
 
 

@@ -86,11 +86,10 @@ def classify(code, text):
 
 
 class Coordinator:
-    def __init__(self, directory, config, local):
+    def __init__(self, directory, config):
         self.directory = directory
         self.routes = config["routes"]
         self.race = Race(config)
-        self.local = local
         self.inventory_s = None
         self.prefix = "cg-" + uuid.uuid4().hex[:16]
         self.jobs = {}
@@ -104,12 +103,11 @@ class Coordinator:
 
     def save(self, done=False):
         r = self.race
-        report = dict(mode="local" if self.local else "agents", inventory_s=self.inventory_s,
+        report = dict(inventory_s=self.inventory_s,
                       winner=self.jobs.get(r.winner), starts=r.starts, stop=r.stop_reason,
                       pending=list(r.active), review=r.review, released=self.released,
                       elapsed_s=self.elapsed(), done=done)
-        state = dict(report, workers=list(r.route), baseline=sorted(r.baseline),
-                     jobs=self.jobs, events=r.log, deadline_s=r.p["deadline_s"])
+        state = dict(report, baseline=sorted(r.baseline), jobs=self.jobs, events=r.log)
         tmp = self.directory / "state.tmp"
         tmp.write_text(json.dumps(state, indent=2) + "\n")
         tmp.replace(self.directory / "state.json")
@@ -134,10 +132,8 @@ class Coordinator:
         self.results.put_nowait((received, event))
 
     def launch(self, grant):
-        n, w = grant["attempt"], grant["worker"]
-        if not self.local:
-            (self.directory / f"request-{w}").unlink(missing_ok=True)
-        self.jobs[n] = dict(session=f"{self.prefix}-{n}", worker=w, route=grant["route"],
+        n = grant["attempt"]
+        self.jobs[n] = dict(session=f"{self.prefix}-{n}", slot=grant["slot"], route=grant["route"],
                             config=str(self.directory / f"cli-{n}.json"))
         self.save()  # Record intent before any billable call.
         task = asyncio.create_task(self.request(n))
@@ -161,8 +157,6 @@ class Coordinator:
         r = self.race
         n, kind = event["attempt"], event["result"]
         job = self.jobs[n]
-        if kind == "ready" or r.stop_reason:
-            (self.directory / "stop").touch()
         if kind in ("ready", "uncertain", "transient", "refused"):
             lookup = self.elapsed()
             rows = await sessions(job["config"])
@@ -189,8 +183,6 @@ class Coordinator:
         r.event(t, event)
         if r.winner == n:
             job["verified_s"] = self.elapsed()
-        if r.stop_reason:
-            (self.directory / "stop").touch()
         report = self.save()
         if r.winner == n:
             print(json.dumps(report), flush=True)
@@ -205,7 +197,6 @@ class Coordinator:
         self.results = asyncio.Queue()
         r = self.race
         self.directory.mkdir(mode=0o700)
-        self.save()  # Workers can queue during inventory. Dispatch still requires a baseline.
         base = await sessions(self.directory / "inventory.json")
         self.inventory_s = self.elapsed()
         if base is None:
@@ -219,46 +210,18 @@ class Coordinator:
             if not self.results.empty():
                 await self.receive(*self.results.get_nowait())
                 continue
-            available = None if self.local else {
-                w for w in r.route if (self.directory / f"request-{w}").exists()
-            }
-            grant = r.dispatch(self.elapsed(), available)
+            grant = r.dispatch(self.elapsed())
             if grant:
                 self.launch(grant)
-            if r.stop_reason:
-                (self.directory / "stop").touch()
-                if not r.active:
-                    break
+            if r.stop_reason and not r.active:
+                break
             try:
                 item = await asyncio.wait_for(self.results.get(), 0.2)
             except asyncio.TimeoutError:
                 continue
             await self.receive(*item)
-        (self.directory / "stop").touch()
         print(json.dumps(self.save(done=True)), flush=True)
         return 2 if r.review else (0 if r.winner else 1)
-
-
-def worker(directory, number):
-    """Submit at most one outstanding request. The coordinator owns all subprocesses."""
-    path = directory / "state.json"
-    until = time.monotonic() + 30
-    while not path.exists():
-        if time.monotonic() >= until:
-            raise SystemExit("Coordinator did not publish state.json within 30 seconds")
-        time.sleep(0.1)
-    state = json.loads(path.read_text())
-    if state["mode"] != "agents":
-        raise SystemExit("A local coordinator does not accept external workers")
-    if number not in state["workers"]:
-        raise ValueError("Unknown worker ID")
-    end = time.monotonic() + state["deadline_s"]
-    request = directory / f"request-{number}"
-    while time.monotonic() < end and not (directory / "stop").exists():
-        if not request.exists():
-            request.touch()
-        time.sleep(0.2)
-    return 0
 
 
 def main():
@@ -266,19 +229,17 @@ def main():
     subs = parser.add_subparsers(dest="command", required=True)
     start = subs.add_parser("start", help="Start a live, potentially billable run")
     start.add_argument("--config", type=Path, default=DEFAULT)
-    start.add_argument("--local", action="store_true", help="Schedule all IDs without waiting for subagents")
-    join = subs.add_parser("worker")
-    join.add_argument("--id", type=int, required=True)
-    for sub in (start, join, subs.add_parser("cancel")):
+    for sub in (start, subs.add_parser("cancel", help="Stop new starts and let pending requests finish")):
         sub.add_argument("--run-dir", required=True, type=Path)
     args = parser.parse_args()
     directory = args.run_dir.absolute()
-    if args.command == "worker":
-        return worker(directory, args.id)
     if args.command == "cancel":
         (directory / "cancel").touch()
         return 0
-    controller = Coordinator(directory, json.loads(args.config.read_text()), args.local)
+    try:
+        controller = Coordinator(directory, json.loads(args.config.read_text()))
+    except (KeyError, ValueError) as exc:
+        parser.error(f"Invalid configuration: {exc}")
 
     def cancel(*_):
         controller.cancelled = True
