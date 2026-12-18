@@ -63,22 +63,26 @@ async def sessions(path):
 
 
 def classify(code, text):
+    """Return only the outcome and status. CLI 0.8.1 translates some HTTP errors."""
     if code == 0 and "[colab] Session READY." in text.splitlines():
-        return "ready"
+        return "ready", None
     if code in (None, 0):
-        return "uncertain"
-    if "Allocation refused (precondition failed)" in text or "HTTP 412" in text:
-        return "refused"
+        return "uncertain", None
+    match = re.search(r"\bHTTP ([45]\d\d)\b", text)
+    status = int(match[1]) if match else None
+    if "Allocation refused (precondition failed)" in text or status == 412:
+        return "refused", 412
     if "Backend rejected accelerator" in text:
-        return "rejected"
-    if re.search(r"HTTP (502|503|504)\b", text):
-        return "transient"
-    if "Too Many Requests" in text or "HTTP 429" in text:
-        return "throttle"
-    if re.search(r"HTTP (401|403)\b|Unauthorized|Forbidden|invalid_grant|No such option|"
-                 r"Invalid value|insufficient compute units", text, re.I):
-        return "fatal"
-    return "uncertain"
+        return "rejected", 400
+    if status in (502, 503, 504):
+        return "transient", status
+    if "Too Many Requests" in text or status == 429:
+        return "throttle", 429
+    if status in (401, 403) or re.search(
+            r"Unauthorized|Forbidden|invalid_grant|No such option|Invalid value|insufficient compute units",
+            text, re.I):
+        return "fatal", status
+    return "uncertain", status
 
 
 class Coordinator:
@@ -87,6 +91,7 @@ class Coordinator:
         self.routes = config["routes"]
         self.race = Race(config)
         self.local = local
+        self.inventory_s = None
         self.prefix = "cg-" + uuid.uuid4().hex[:16]
         self.jobs = {}
         self.released = []
@@ -99,7 +104,8 @@ class Coordinator:
 
     def save(self, done=False):
         r = self.race
-        report = dict(winner=self.jobs.get(r.winner), starts=r.starts, stop=r.stop_reason,
+        report = dict(mode="local" if self.local else "agents", inventory_s=self.inventory_s,
+                      winner=self.jobs.get(r.winner), starts=r.starts, stop=r.stop_reason,
                       pending=list(r.active), review=r.review, released=self.released,
                       elapsed_s=self.elapsed(), done=done)
         state = dict(report, workers=list(r.route), baseline=sorted(r.baseline),
@@ -115,14 +121,17 @@ class Coordinator:
         args = ["new", "-s", job["session"], "--gpu", route["gpu"]]
         if route["high_mem"]:
             args.append("--high-mem")
+        started = self.elapsed()
         code, text = await cli(job["config"], *args, timeout=150)
-        kind = classify(code, text)
-        event = dict(attempt=n, result=kind)
+        received = self.elapsed()
+        kind, status = classify(code, text)
+        event = dict(attempt=n, result=kind, http_status=status,
+                     request_s=round(received - started, 3))
         if kind == "throttle":
             retry = re.search(r"(?im)^Retry-After:\s*(\d+)\s*$", text)
             if retry:
                 event["retry_after_s"] = int(retry[1])
-        self.results.put_nowait((self.elapsed(), event))
+        self.results.put_nowait((received, event))
 
     def launch(self, grant):
         n, w = grant["attempt"], grant["worker"]
@@ -155,7 +164,9 @@ class Coordinator:
         if kind == "ready" or r.stop_reason:
             (self.directory / "stop").touch()
         if kind in ("ready", "uncertain", "transient", "refused"):
+            lookup = self.elapsed()
             rows = await sessions(job["config"])
+            event["lookup_s"] = round(self.elapsed() - lookup, 3)
             matches = [ep for ep, name in (rows or {}).items() if name == job["session"]]
             if len(matches) == 1:
                 if kind != "ready":
@@ -176,6 +187,8 @@ class Coordinator:
         if t >= r.p["deadline_s"]:
             r.freeze(t, "deadline")
         r.event(t, event)
+        if r.winner == n:
+            job["verified_s"] = self.elapsed()
         if r.stop_reason:
             (self.directory / "stop").touch()
         report = self.save()
@@ -192,7 +205,9 @@ class Coordinator:
         self.results = asyncio.Queue()
         r = self.race
         self.directory.mkdir(mode=0o700)
+        self.save()  # Workers can queue during inventory. Dispatch still requires a baseline.
         base = await sessions(self.directory / "inventory.json")
+        self.inventory_s = self.elapsed()
         if base is None:
             r.freeze(self.elapsed(), "inventory_failed")
         else:
@@ -226,7 +241,15 @@ class Coordinator:
 
 def worker(directory, number):
     """Submit at most one outstanding request. The coordinator owns all subprocesses."""
-    state = json.loads((directory / "state.json").read_text())
+    path = directory / "state.json"
+    until = time.monotonic() + 30
+    while not path.exists():
+        if time.monotonic() >= until:
+            raise SystemExit("Coordinator did not publish state.json within 30 seconds")
+        time.sleep(0.1)
+    state = json.loads(path.read_text())
+    if state["mode"] != "agents":
+        raise SystemExit("A local coordinator does not accept external workers")
     if number not in state["workers"]:
         raise ValueError("Unknown worker ID")
     end = time.monotonic() + state["deadline_s"]
@@ -243,7 +266,7 @@ def main():
     subs = parser.add_subparsers(dest="command", required=True)
     start = subs.add_parser("start", help="Start a live, potentially billable run")
     start.add_argument("--config", type=Path, default=DEFAULT)
-    start.add_argument("--local", action="store_true", help="Schedule without subagents")
+    start.add_argument("--local", action="store_true", help="Schedule all IDs without waiting for subagents")
     join = subs.add_parser("worker")
     join.add_argument("--id", type=int, required=True)
     for sub in (start, join, subs.add_parser("cancel")):

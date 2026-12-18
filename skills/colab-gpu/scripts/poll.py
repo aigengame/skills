@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared scheduling policy. Run this file to preview or replay without Colab."""
+"""Preview the policy, replay synthetic events, or summarize a recorded run offline."""
 import argparse
 from collections import Counter, deque
 from itertools import groupby
@@ -117,7 +117,9 @@ class Race:
         if not positive(attempt) or attempt not in self.active:
             raise ValueError("Expected one terminal result per issued attempt")
         route = self.route[self.active.pop(attempt)]
-        self.emit(t, "result", attempt=attempt, result=kind)
+        metrics = {key: e[key] for key in ("http_status", "request_s", "lookup_s", "retry_after_s")
+                   if key in e}
+        self.emit(t, "result", attempt=attempt, result=kind, **metrics)
         if kind == "ready":
             # The adapter must establish ownership independently of observed VRAM.
             endpoint = e.get("endpoint")
@@ -145,21 +147,55 @@ class Race:
             self.freeze(t, "fatal")
         elif kind == "rejected":
             self.blocked.add(route)
-        elif kind == "transient":
+        elif kind in ("transient", "refused", "throttle"):
+            if not self.stop_reason and kind != "transient":
+                self.global_count += 1
+                if self.global_count >= self.p["max_global_refusals"]:
+                    self.freeze(t, "global_limit")
+            if self.stop_reason or self.starts >= self.p["max_starts"]:
+                self.emit(t, "backoff_skipped", attempt=attempt, reason=self.stop_reason or "budget")
+                return
+            self.backoff(t, route, kind, e.get("retry_after_s", 0))
+        else:
+            raise ValueError("Unknown event")
+
+    def backoff(self, t, route, kind, retry_after):
+        if kind == "transient":
             self.fail[route] += 1
             until = t + self.delay("route_wait_s", self.fail[route])
             self.cooldown[route] = max(self.cooldown[route], until)
             self.emit(t, "route_wait", route=route, until=self.cooldown[route])
-        elif kind in ("refused", "throttle"):
-            self.global_count += 1
+        else:
             self.fail[kind] += 1
             pause = self.delay(kind + "_wait_s", self.fail[kind])
-            self.next_start = max(self.next_start, t + max(pause, e.get("retry_after_s", 0)))
+            self.next_start = max(self.next_start, t + max(pause, retry_after))
             self.emit(t, "global_wait", until=self.next_start)
-            if self.global_count >= self.p["max_global_refusals"]:
-                self.freeze(t, "global_limit")
-        else:
-            raise ValueError("Unknown event")
+
+
+def summarize(state):
+    """Read recorded times directly. Omit private job, session and inventory data."""
+    attempts = {}
+    for e in state["events"]:
+        n = e.get("attempt")
+        if e["action"] == "start":
+            attempts[n] = dict(attempt=n, worker=e["worker"], route=e["route"], start_s=e["t"])
+        elif e["action"] == "result":
+            attempts[n].update(result=e["result"], result_s=e["t"], http_status=e.get("http_status"),
+                               request_s=e.get("request_s"), lookup_s=e.get("lookup_s"))
+            if "retry_after_s" in e:
+                attempts[n]["retry_after_s"] = e["retry_after_s"]
+        elif e["action"] == "backoff_skipped":
+            attempts[n]["backoff_skipped"] = e["reason"]
+    winner = state["winner"]
+    if winner:
+        winner = {k: winner.get(k) for k in ("worker", "route", "received_s", "verified_s")}
+    first = next(iter(attempts.values()), {})
+    return dict(mode=state.get("mode"), inventory_s=state.get("inventory_s"),
+                first_start_s=first.get("start_s"), starts=state["starts"], winner=winner,
+                stop=state["stop"], done=state["done"], pending=state["pending"],
+                released=state["released"], review=state["review"],
+                finished_s=state["elapsed_s"] if state["done"] else None,
+                attempts=list(attempts.values()))
 
 
 def replay(config, trace, seed=0):
@@ -188,16 +224,27 @@ def replay(config, trace, seed=0):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--config", type=Path, default=DEFAULT)
-    ap.add_argument("--replay", type=Path, help="Synthetic JSON event trace")
+    inputs = ap.add_mutually_exclusive_group()
+    inputs.add_argument("--replay", type=Path, help="Synthetic JSON event trace")
+    inputs.add_argument("--summary", type=Path, help="Read a recorded state.json without contacting Colab")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
-    config = json.loads(args.config.read_text())
-    if args.replay:
-        data = replay(config, json.loads(args.replay.read_text()), args.seed)
+    if args.summary:
+        state = json.loads(args.summary.read_text())
+        if "done" not in state or "events" not in state:
+            ap.error("Expected a live or completed state.json. Use --replay for synthetic events.")
+        data = summarize(state)
     else:
-        index, p = parse(config)
-        data = {"workers_in_priority_order": [{"worker": i, "route": index[i]}
-                                              for i in p["order"]], "policy": p}
+        config = json.loads(args.config.read_text())
+        if args.replay:
+            trace = json.loads(args.replay.read_text())
+            if "done" in trace:
+                ap.error("Use --summary for a recorded run")
+            data = replay(config, trace, args.seed)
+        else:
+            index, p = parse(config)
+            data = {"workers_in_priority_order": [{"worker": i, "route": index[i]}
+                                                  for i in p["order"]], "policy": p}
     print(json.dumps(data, indent=2))
 
 

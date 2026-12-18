@@ -24,6 +24,11 @@ mode = os.environ["TEST_MODE"]
 with (root / "calls").open("a") as stream:
     stream.write(json.dumps([verb, *args]) + "\n")
 if verb == "sessions":
+    if mode == "prequeue" and config.name == "inventory.json":
+        end = time.monotonic() + 4
+        while not (root / "request-2").exists() and time.monotonic() < end:
+            time.sleep(0.03)
+        assert (root / "request-2").exists() and not (root / "vm-ep1").exists()
     if mode == "bad-inventory":
         print("unexpected format")
         sys.exit(0)
@@ -42,6 +47,11 @@ elif verb == "new":
     assert args[0] == "-s" and args[2] == "--gpu"
     session = args[1]
     n = int(session.split("-")[-1])
+    if mode in ("refused", "transient", "throttle"):
+        print({"refused": "[colab] Allocation refused (precondition failed).",
+               "transient": "[colab] Backend returned HTTP 503 while allocating G4.",
+               "throttle": "HTTP 429 Too Many Requests"}[mode], "PRIVATE_TEST_OUTPUT")
+        sys.exit(1)
     if mode == "rejected":
         print("[colab] Backend rejected accelerator 'A100'.")
         sys.exit(1)
@@ -111,15 +121,16 @@ class CliTests(unittest.TestCase):
         return [c for c in map(json.loads, calls) if c[0] == verb]
 
     def test_real_worker_and_isolated_winner(self):
-        env = self.environment("success")
+        env = self.environment("prequeue")
         self.path.write_text(json.dumps(self.cfg))
-        with subprocess.Popen(self.command("start", "--config", str(self.path)),
-                              env=env, stdout=subprocess.PIPE, text=True) as coordinator:
-            end = time.monotonic() + 5
-            while not (self.directory / "state.json").exists() and time.monotonic() < end:
-                time.sleep(0.05)
-            subprocess.run(self.command("worker", "--id", "2"), env=env, check=True, timeout=6)
+        with ExitStack() as stack:
+            worker = stack.enter_context(subprocess.Popen(self.command("worker", "--id", "2"), env=env))
+            time.sleep(0.2)  # Let the worker reach the initially absent run directory.
+            self.assertFalse(self.directory.exists())
+            coordinator = stack.enter_context(subprocess.Popen(
+                self.command("start", "--config", str(self.path)), env=env, stdout=subprocess.PIPE, text=True))
             out, _ = coordinator.communicate(timeout=6)
+            self.assertEqual(worker.wait(timeout=3), 0)
         self.assertEqual(coordinator.returncode, 0, out)
         report = json.loads(out.splitlines()[-1])
         winner = report["winner"]
@@ -129,12 +140,51 @@ class CliTests(unittest.TestCase):
                                               "--gpu", "A100", "--high-mem"]])
         self.assertEqual(self.calls("stop"), [])
 
+    def summary(self):
+        state = self.directory / "state.json"
+        original = state.read_bytes()
+        proc = subprocess.run([sys.executable, "-B", str(ENTRY.with_name("poll.py")),
+                               "--summary", str(state)], env=self.environment("success"),
+                              check=True, capture_output=True, text=True, timeout=3)
+        self.assertEqual(original, state.read_bytes())
+        self.assertNotIn("PRIVATE_TEST_OUTPUT", original.decode() + proc.stdout)
+        return json.loads(proc.stdout)
+
+    def test_summary_exposes_only_diagnostics(self):
+        self.cfg["policy"]["max_starts"] = 1
+        self.invoke("transient", 1)
+        summary = self.summary()
+        self.assertEqual(summary["mode"], "local")
+        self.assertEqual(summary["starts"], 1)
+        attempt, = summary["attempts"]
+        self.assertEqual((attempt["http_status"], attempt["result"]), (503, "transient"))
+        self.assertGreaterEqual(attempt["request_s"], 0)
+        self.assertGreaterEqual(attempt["lookup_s"], 0)
+        self.assertLessEqual(summary["inventory_s"], summary["first_start_s"])
+        self.assertEqual(len(self.calls("new")), 1)
+
+    def test_refusal_and_throttle_keep_http_status(self):
+        for mode, status in (("refused", 412), ("throttle", 429)):
+            with self.subTest(mode=mode):
+                self.directory = self.root / mode
+                self.cfg["policy"]["max_global_refusals"] = 1
+                self.invoke(mode, 1)
+                row, = self.summary()["attempts"]
+                self.assertEqual((row["http_status"], row["result"]), (status, mode))
+                self.assertEqual(row["backoff_skipped"], "global_limit")
+
     def test_first_reply_wins_late_session_released(self):
         report = self.invoke("race")
         self.assertEqual(report["winner"]["endpoint"], "ep2")
         self.assertEqual((report["starts"], report["released"]), (2, [1]))
         self.assertEqual(self.calls("stop"), [["stop", "-s", "ep1"]])
         self.assertTrue((self.directory / "vm-ep2").exists())
+        summary = self.summary()
+        self.assertNotIn("ep2", json.dumps(summary))
+        self.assertNotIn(str(self.directory), json.dumps(summary))
+        self.assertLessEqual(summary["winner"]["received_s"], summary["winner"]["verified_s"])
+        self.assertLess(summary["winner"]["verified_s"], summary["finished_s"])
+        self.assertEqual(summary["released"], [1])
 
     def test_six_worker_processes_keep_one_session(self):
         env = self.environment("six")
@@ -152,7 +202,12 @@ class CliTests(unittest.TestCase):
             out, _ = coordinator.communicate(timeout=30)
             for proc in workers:
                 self.assertEqual(proc.wait(timeout=3), 0)
-        report = json.loads(out.splitlines()[-1])
+        handoff, report = map(json.loads, out.splitlines())
+        self.assertFalse(handoff["done"])
+        self.assertEqual(handoff["winner"], report["winner"])
+        self.assertEqual(len(handoff["pending"]), 5)
+        self.assertTrue(report["done"])
+        self.assertEqual(report["mode"], "agents")
         self.assertEqual(coordinator.returncode, 0, out)
         self.assertEqual(report["winner"]["endpoint"], "ep6")
         self.assertEqual(sorted(report["released"]), [1, 2, 3, 4, 5])

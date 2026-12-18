@@ -6,7 +6,7 @@ import unittest
 HERE = Path(__file__).resolve().parents[1] / "skills"
 sys.path.insert(0, str(HERE / "colab-gpu" / "scripts"))
 try:
-    from poll import DEFAULT, Race, replay
+    from poll import DEFAULT, Race, replay, summarize
 finally:
     sys.path.pop(0)
 
@@ -78,6 +78,33 @@ class PolicyTests(unittest.TestCase):
         r = self.run_trace(*[event(6, n, "refused") for n in (1, 2, 3)], end_s=500)
         self.assertEqual(r["stop"], "global_limit")
         self.assertEqual(r["starts"], 3)
+        self.assertEqual(len(actions(r, "global_wait")), 2)
+
+    def test_drain_accounts_for_late_errors_without_retrying(self):
+        r = self.run_trace(ready(9, 3, "L"), event(10, 4, "refused"),
+                           event(11, 1, "transient", reconciled=True),
+                           event(12, 2, "throttle"), event(13, 5, "uncertain"))
+        self.assertFalse(actions(r, "global_wait") or actions(r, "route_wait"))
+        self.assertEqual([e["attempt"] for e in actions(r, "backoff_skipped")], [4, 1, 2])
+        self.assertEqual(r["review"], [5])
+        self.assertEqual(r["winner"], 3)
+        self.assertFalse(r["pending"])
+
+    def test_summary_of_recorded_fractional_times_does_not_reschedule(self):
+        record = dict(starts=1, winner=dict(route="l4", worker=4, received_s=27.961,
+                                            session="PRIVATE", config="PRIVATE", endpoint="PRIVATE"),
+                      done=True, stop="winner", elapsed_s=51.429, pending=[], released=[], review=[],
+                      events=[dict(t=24.287, action="start", attempt=1, route="l4", worker=4),
+                              dict(t=27.961, action="result", attempt=1, result="ready"),
+                              dict(t=27.961, action="keep", attempt=1)])
+        report = summarize(record)
+        self.assertNotIn("PRIVATE", json.dumps(report))
+        self.assertEqual(report["first_start_s"], 24.287)
+        self.assertEqual(report["winner"]["received_s"], 27.961)
+        self.assertIsNone(report["winner"]["verified_s"])
+        self.assertEqual(report["finished_s"], 51.429)
+        self.assertEqual(report["attempts"][0]["result_s"], 27.961)
+        self.assertIsNone(report["attempts"][0]["http_status"])
 
     def test_transient_shared_wait(self):
         r = self.run_trace(event(1, 1, "transient", reconciled=True), end_s=22)

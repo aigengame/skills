@@ -6,8 +6,8 @@ description: Acquire one Google Colab GPU runtime with bounded parallel requests
 # Acquire one Colab GPU
 
 Return the first successful allocation. Accept either A100 size. Never discard a
-session because of its memory size or missing hardware measurements. Finish at
-session handoff.
+session because of its memory size or missing hardware measurements. Hand off
+the verified winner promptly and finish accounting for pending allocations.
 
 Use Python 3.10+ and an authenticated `colab` CLI on a shared POSIX host. The
 adapter targets [google-colab-cli 0.8.1](https://github.com/googlecolab/google-colab-cli/tree/v0.8.1).
@@ -46,43 +46,62 @@ once in the routes and once in the order. Use only GPU options supported by
   Three such responses stop new requests. Respect any longer server delay.
   Authentication errors or uncertain ownership stop new requests.
 
-## Run the coordinator and workers
+## Choose one launch mode
 
 Choose a fresh, absolute path in a private, persistent location outside the
 project. For example, set `RUN="$HOME/.colab-gpu-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"`.
-Pass the expanded path to each agent. The [coordinator](scripts/acquire.py)
-creates this directory. Keep it until the session has been released.
+The [coordinator](scripts/acquire.py) creates this directory. Keep it until
+the session has been released. Start only one coordinator per acquisition.
+Both modes use the same requests, spacing, limits and ownership checks.
 
-1. Start the coordinator in a process that can continue while the agents run.
-   Wait for `state.json`. If the process exits, inspect the result first.
+**Default with subagents.** Start the coordinator in a persistent process and
+launch one subagent per configured ID in parallel, six by default. Launch them
+in `policy.order` without waiting for the initial session inventory.
 
-   ```sh
-   python3 scripts/acquire.py start --run-dir "$RUN"
-   ```
+```sh
+python3 scripts/acquire.py start --run-dir "$RUN"
+```
 
-2. Launch one subagent per configured ID in parallel, six by default. Give
-   each the skill path, run path and its own ID. Each subagent runs only
-   the following command with its assigned number and waits for exit.
+Give each subagent the skill path, the expanded run path and its ID. Each runs
+only the worker command with its assigned number and waits for exit.
 
-   ```sh
-   python3 scripts/acquire.py worker --run-dir "$RUN" --id 0
-   ```
+```sh
+python3 scripts/acquire.py worker --run-dir "$RUN" --id 0
+```
 
-   The worker submits requests to the coordinator. Only the coordinator
-   starts CLI processes, tracks results and releases duplicates. If delegation
-   is unavailable, use `start --local` in step 1 instead and skip step 2.
-   Never start both modes for the same acquisition.
+Workers wait up to 30 seconds for the initial `state.json`. They can queue
+while the coordinator reads the inventory. Only the coordinator can start CLI
+requests. It must confirm the initial inventory before the first allocation.
 
-3. The first successful reply stops polling. Workers exit on the stop signal.
-   Leave the coordinator running until its final JSON report has `done: true`.
-   In-flight requests can still succeed. To cancel before success, run
-   `python3 scripts/acquire.py cancel --run-dir "$RUN"`. Allow time for pending
-   requests and cleanup after cancellation or the deadline.
+**Low latency with `--local`.** Use this mode when the user prioritizes
+startup speed or delegation is unavailable. The coordinator schedules all
+configured IDs itself as soon as the inventory is ready. Skip the subagents.
 
-## Hand off the result
+```sh
+python3 scripts/acquire.py start --local --run-dir "$RUN"
+```
 
-Report the winner's `session`, private CLI `config` path, requested route,
-elapsed time, attempt count, confirmed releases and outstanding review IDs.
+## Hand off the winner and finish cleanup
+
+Read the coordinator's JSON lines or the private `state.json`. All times
+are seconds from coordinator startup unless marked as durations.
+
+1. **Receipt.** The first successful reply stops new starts. Workers exit.
+   `winner.received_s` records when the CLI reported success. If the reply
+   was lost, it records when the inventory lookup recovered the assignment.
+   A worker exit or a stop file alone does not establish ownership.
+2. **Handoff.** As soon as a report contains a winner with `verified_s`,
+   give the caller its `session`, private `config` path and requested route. The
+   coordinator has verified the unique assignment outside the initial
+   inventory. The caller can use it while `done` is still false.
+3. **Completion.** Keep the coordinator running and monitor it until
+   `done: true`. Late requests can still succeed. Report the final
+   `elapsed_s`, attempt count, confirmed releases and IDs that need review. Do not
+   terminate the coordinator at handoff.
+
+To cancel before success, run `python3 scripts/acquire.py cancel --run-dir "$RUN"`.
+Allow time for pending requests and cleanup after cancellation or the deadline.
+
 The caller needs both the path and the name, for example
 `colab --config "$CONFIG" status -s "$SESSION"`. Retain that session for the
 caller. Do not print the contents of CLI files or authentication output.
@@ -97,3 +116,17 @@ Only release an extra allocation whose unique job name still maps to its
 recorded endpoint, outside the initial inventory and distinct from the winner.
 Verify its removal. Never use a name prefix, an unknown `[?]` entry or the
 inventory difference alone to infer ownership. Never stop all sessions.
+
+## Inspect a recorded run offline
+
+```sh
+python3 scripts/poll.py --summary "$RUN/state.json"
+```
+
+The summary reads a live or completed snapshot. It omits aliases, endpoints,
+private paths and raw CLI output. Use `--replay` only for synthetic traces.
+Compare `inventory_s`, `first_start_s`, the winner times and `finished_s`.
+Each completed attempt shows its outcome, the HTTP status when identifiable,
+and the durations of the CLI request and inventory lookup (`request_s` and
+`lookup_s`). A null value indicates unavailable data. `backoff_skipped`
+gives the reason a failed request did not schedule another wait.
