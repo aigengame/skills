@@ -18,12 +18,11 @@ or suggesting the wrong solution. Judge separately:
 - Whether the suggested change is an appropriate and sufficiently small solution.
 
 **Requirement standing** is current authority that the product owes a behavior, such as a recorded
-user outcome, approved acceptance criterion, accepted compatibility obligation, a current public
-promise that existed before this PR, or hard safety, integrity, or interoperability constraint. A
-probe, current behavior, review finding, or regression test can prove a fact without establishing
-that the current goal must support it. Code, tests, or documentation added by this PR are derived
-artifacts: they inherit standing only when they trace to an authority outside this PR, and cannot
-prove their own standing.
+user outcome, approved acceptance criterion, a current public promise that existed before this PR,
+or hard safety, integrity, or interoperability constraint. A probe, current behavior, review
+finding, or regression test can prove a fact without establishing that the current goal must
+support it. Code, tests, or documentation added by this PR are derived artifacts: they inherit
+standing only when they trace to an authority outside this PR, and cannot prove their own standing.
 
 Protect correctness, existing working results, fast feedback, reversible changes, and long-term
 comprehensibility. Do not introduce disproportionate software entropy merely to close a review,
@@ -40,7 +39,7 @@ eliminate a minor inconsistency, or satisfy an abstract idea of completeness.
   standing is an observation for a support decision, not an automatic fix or regression obligation.
 - Use consistency to reduce comprehension cost, not to justify new abstractions or global
   mechanisms.
-- Preserve existing test, performance, compatibility, and architecture results unless evidence
+- Preserve existing test, performance, and architecture results unless evidence
   shows they should change, but do not treat current code or tests as standalone authority over
   product support scope.
 - Keep complexity required to fix the current problem. Require credible risk to justify additional
@@ -57,7 +56,7 @@ Before handling feedback, confirm:
 - The current issue, the originating requirement for the slice, the record that introduced the
   disputed behavior, acceptance criteria, design decisions, and project rules.
 - Supported inputs and behaviors, explicit exclusions, current public promises, and demonstrated
-  compatibility dependencies.
+  external dependencies.
 - Current observable behavior and tests that already pass.
 - The baseline, target, and measurements for performance changes.
 - Work explicitly outside the current PR.
@@ -77,9 +76,9 @@ For every review comment, identify:
 1. **Problem claim**: What does the reviewer say is wrong?
 2. **Evidence**: Which code, test, specification, measurement, or project rule supports the claim?
 3. **Impact**: What observable consequence occurs if it remains unchanged?
-4. **Requirement standing**: Which current user outcome, acceptance criterion, compatibility
-   obligation, public promise, or hard constraint requires the affected input or behavior, and who
-   owns an unresolved support decision?
+4. **Requirement standing**: Which current user outcome, acceptance criterion, public promise, or
+   hard constraint requires the affected input or behavior, and who owns an unresolved support
+   decision?
 5. **Suggested solution, if any**: What change does the reviewer propose?
 6. **Uncertainty**: Which parts remain assumptions or require verification?
 
@@ -194,18 +193,17 @@ State what is adopted, what is not adopted, and why.
 #### Decision Required
 
 Use **Decision Required** when the technical finding is confirmed or plausible but requirement
-standing, compatibility treatment, acceptable cost, or the next action under unresolved evidence
-still needs an authorized decision. Route support scope and compatibility promises to the designated
-product or support decision owner. Route the implementation, current PR action, and acceptable
-engineering cost to the maintainer. One person can hold both roles. If no owner is designated,
-follow the project's governance or ask the user. State the known facts, the authority gap, the effects
-of support and non-support, simpler options, a recommendation, the decision owner, and the dependent
-work to pause. Options can include deliberate support, compatibility-preserving deprecation, refusal
-through an existing channel, or no change. Do not implement the broadest case by default.
+standing, acceptable cost, or the next action under unresolved evidence still needs an authorized
+decision. Route support scope and public promises to the designated product or support decision
+owner. Route the implementation, current PR action, and acceptable engineering cost to the
+maintainer. One person can hold both roles. If no owner is designated, follow the project's
+governance or ask the user. State the known facts, the authority gap, the effects of support and
+non-support, simpler options, a recommendation, the decision owner, and the dependent work to
+pause. Options can include deliberate support, explicit deprecation, refusal through an existing
+channel, or no change. Do not implement the broadest case by default.
 
 **Decision Required** takes precedence over **Do Not Adopt** while a current public promise,
-demonstrated external dependency, or hard constraint leaves compatibility treatment or follow-up
-work unresolved.
+demonstrated external dependency, or hard constraint leaves follow-up work unresolved.
 
 #### Do Not Adopt
 
@@ -214,13 +212,13 @@ Do not adopt when:
 - Current evidence disproves the claim, or a bounded investigation finds no supporting evidence
   and the residual risk does not justify a change.
 - The designated product or support decision owner has explicitly excluded the affected input or
-  behavior, compatibility treatment is resolved, neither a current public promise nor a demonstrated
-  external dependency nor a hard constraint requires further work, and the retained behavior does
-  not silently corrupt data or report false success.
+  behavior, neither a current public promise nor a demonstrated external dependency nor a hard
+  constraint requires further work, and the retained behavior does not silently corrupt data or
+  report false success.
 - The suggestion solves a problem outside the current scope.
 - A minor difference creates no material comprehension or maintenance cost.
 - The change would introduce substantially greater software entropy.
-- The change would regress performance, coverage, compatibility, or architecture.
+- The change would regress performance, coverage, or architecture.
 
 Do not adopt silently. Provide the evidence, explain what remains unchanged, and disclose any known
 residual risk.
@@ -340,6 +338,6 @@ modifications.
 - Do not replace verification with argument; declining feedback also requires evidence.
 - Do not expand into a comprehensive review or architectural rewrite unrelated to the current
   feedback.
-- Leave support scope and compatibility promises to the designated product or support decision
+- Leave support scope and public promises to the designated product or support decision
   owner. Leave implementation, PR action, and engineering cost to the maintainer. One person can
   hold both roles; review supplies input and feedback.
