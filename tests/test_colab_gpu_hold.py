@@ -1,4 +1,5 @@
 """Unit and offline CLI-double tests for skills/colab-gpu/scripts/hold.py."""
+import asyncio
 from datetime import datetime
 import json
 import os
@@ -23,7 +24,7 @@ finally:
 
 FAKE = r'''
 from pathlib import Path
-import json, os, sys, time
+import json, os, signal, subprocess, sys, time
 flag, config, verb, *args = sys.argv[1:]
 assert flag == "--config"
 config = Path(config)
@@ -33,6 +34,14 @@ with (root / "calls").open("a") as stream:
     stream.write(json.dumps([verb, *args]) + "\n")
 
 if verb == "sessions":
+    sess_count_file = root / "sessions-count"
+    sn = int(sess_count_file.read_text()) + 1 if sess_count_file.exists() else 1
+    sess_count_file.write_text(str(sn))
+    if mode == "pause-expiry-sessions" and sn == 2:
+        (root / "expiry-sessions-paused").touch()
+        end = time.monotonic() + 10
+        while not (root / "resume-expiry-sessions").exists() and time.monotonic() < end:
+            time.sleep(0.02)
     if mode == "stderr-warning":
         print("Warning: Keyring 'login' is locked.", file=sys.stderr)
     if mode == "bad-inventory":
@@ -41,8 +50,11 @@ if verb == "sessions":
     print("[colab] Notice: test")
     if config.exists():
         raw = json.loads(config.read_text())
-        name, entry = next(iter(raw.items()))
-        endpoint = entry["endpoint"]
+        if raw:
+            name, entry = next(iter(raw.items()))
+            endpoint = entry["endpoint"]
+        else:
+            name, endpoint = "?", ""
     else:
         name, endpoint = "?", ""
     active = [p.name[3:] for p in sorted(root.glob("vm-*"))]
@@ -57,9 +69,51 @@ elif verb == "exec":
     count_file = root / "exec-count"
     n = int(count_file.read_text()) + 1 if count_file.exists() else 1
     count_file.write_text(str(n))
+    if mode == "hold-probe":
+        (root / "probe-in-flight").touch()
+        end = time.monotonic() + 10
+        while not (root / "release-probe").exists() and time.monotonic() < end:
+            time.sleep(0.02)
+        print("KA_OK")
+        sys.exit(0)
+    if mode == "slow-probe":
+        time.sleep(5)
+        print("KA_OK")
+        sys.exit(0)
+    if mode == "orphan-child":
+        marker = str(root / "delayed-child-marker")
+        child_code = (
+            "import signal, time, pathlib; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "time.sleep(0.5); "
+            f"pathlib.Path({marker!r}).write_text('ALIVE')"
+        )
+        subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        def on_term(*_):
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, on_term)
+        time.sleep(5)
+        sys.exit(0)
     if mode == "auth-eof":
         print("To authorize colab-cli, visit this URL in any browser:", file=sys.stderr)
         print("EOFError: PRIVATE_TEST_OUTPUT", file=sys.stderr)
+        sys.exit(1)
+    if mode == "http-401":
+        print("Backend returned HTTP 401 PRIVATE_TEST_OUTPUT", file=sys.stderr)
+        sys.exit(1)
+    if mode == "http-403":
+        print("Backend returned HTTP 403 PRIVATE_TEST_OUTPUT", file=sys.stderr)
+        sys.exit(1)
+    if mode == "live-404":
+        print("Kernel error HTTP 404 PRIVATE_TEST_OUTPUT", file=sys.stderr)
+        sys.exit(1)
+    if mode == "live-lost-prune":
+        # Simulate colab-cli 0.8.1 pruning private probe config on kernel 404 while VM stays live.
+        config.write_text("{}")
+        print("[colab] Session 'sess-1' appears to be lost (404/401). PRIVATE_TEST_OUTPUT", file=sys.stderr)
         sys.exit(1)
     if mode == "lost-mid-hold":
         vm = root / "vm-ep1"
@@ -168,7 +222,7 @@ class HoldCliTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.run_dir = self.root / "hold-run"
+        self.run_dir = self.root / "hold-run-PRIVATE-SENTINEL"
         self.session_cfg = self.root / "caller-cli.json"
         self.session_name = "sess-1"
         fake = self.root / "colab"
@@ -214,9 +268,19 @@ class HoldCliTests(unittest.TestCase):
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         return rows if verb is None else [r for r in rows if r[0] == verb]
 
+    def reset_fake_state(self):
+        for name in ("calls", "exec-count", "sessions-count", "expiry-sessions-paused",
+                     "resume-expiry-sessions", "probe-in-flight", "release-probe"):
+            p = self.root / name
+            if p.exists():
+                p.unlink()
+        (self.root / "vm-ep1").touch()
+        self.write_caller_config(last_execution=["stdin", None, "2026-12-19 00:00:00"])
+
     def assert_redacted(self, text):
         for secret in ("SECRET_TOKEN_VALUE", "PRIVATE_TEST_OUTPUT", "ep1",
-                       self.session_name, str(self.session_cfg), "https://private.example"):
+                       self.session_name, str(self.session_cfg), str(self.run_dir),
+                       "PRIVATE-SENTINEL", "https://private.example"):
             self.assertNotIn(secret, text)
 
     def test_two_stage_lease_probes_enters_grace_and_auto_releases(self):
@@ -237,7 +301,6 @@ class HoldCliTests(unittest.TestCase):
         self.assertGreaterEqual(final["probes_ok"], 1)
         self.assertEqual(self.calls("stop"), [["stop", "-s", "ep1"]])
         self.assertFalse((self.root / "vm-ep1").exists())
-        # Caller's session config must remain untouched and private probe file cleaned up.
         self.assertEqual(self.session_cfg.read_bytes(), before)
         self.assertFalse((self.run_dir / "probe-cli.json").exists())
 
@@ -246,14 +309,257 @@ class HoldCliTests(unittest.TestCase):
         self.assert_redacted(status_proc.stdout)
         self.assertEqual(json.loads(status_proc.stdout)["stop"], "expired_released")
 
+    def test_auto_release_rechecks_activity_and_controls_after_inventory_query(self):
+        for action in ("activity", "renew", "stop"):
+            with self.subTest(action=action):
+                self.reset_fake_state()
+                self.run_dir = self.root / f"p1-1-{action}"
+                env = self.env("pause-expiry-sessions")
+                with subprocess.Popen(
+                    self.start_cmd("--ttl-s", "1", "--grace-s", "1", "--interval-s", "4", "--jitter-s", "0"),
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ) as proc:
+                    end = time.monotonic() + 8
+                    while time.monotonic() < end and not (self.root / "expiry-sessions-paused").exists():
+                        time.sleep(0.02)
+                    self.assertTrue((self.root / "expiry-sessions-paused").exists())
+
+                    ctrl_proc = None
+                    if action == "activity":
+                        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        self.write_caller_config(running="exec(rework.py)", last_execution=["rework.py", None, stamp])
+                    elif action == "renew":
+                        ctrl_proc = subprocess.Popen(
+                            self.cmd("renew", "--add-s", "10"),
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        )
+                        end2 = time.monotonic() + 3
+                        while time.monotonic() < end2 and not (self.run_dir / "control.json").exists():
+                            time.sleep(0.02)
+                    else:
+                        ctrl_proc = subprocess.Popen(
+                            self.cmd("stop"),
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        )
+                        end2 = time.monotonic() + 3
+                        while time.monotonic() < end2 and not (self.run_dir / "control.json").exists():
+                            time.sleep(0.02)
+
+                    (self.root / "resume-expiry-sessions").touch()
+
+                    if action == "renew":
+                        r_out, r_err = ctrl_proc.communicate(timeout=8)
+                        self.assertEqual(ctrl_proc.returncode, 0, (r_out, r_err))
+                        self.assertEqual(json.loads(r_out)["phase"], "active")
+                        # Stop cleanly without releasing to finish the renewed lease.
+                        stop_done = subprocess.run(self.cmd("stop"), env=env,
+                                                   capture_output=True, text=True, timeout=8)
+                        self.assertEqual(stop_done.returncode, 0, stop_done.stderr)
+                    elif ctrl_proc is not None:
+                        c_out, c_err = ctrl_proc.communicate(timeout=8)
+                        self.assertEqual(ctrl_proc.returncode, 0, (c_out, c_err))
+
+                    out, err = proc.communicate(timeout=10)
+
+                self.assertEqual(proc.returncode, 0, (out, err))
+                self.assertEqual(self.calls("stop"), [])
+                self.assertTrue((self.root / "vm-ep1").exists())
+                final = json.loads(out.splitlines()[-1])
+                if action == "activity":
+                    self.assertEqual(final["stop"], "expired_active")
+                else:
+                    self.assertEqual(final["stop"], "user_stop")
+
+    def test_control_commands_ack_and_reject_completed_or_concurrent(self):
+        # 1) stop --release against unverified-release returns Exit 2 to BOTH caller and controller.
+        env_unv = self.env("unverified-release")
+        with subprocess.Popen(
+            self.start_cmd("--ttl-s", "20", "--grace-s", "5", "--interval-s", "10", "--jitter-s", "0"),
+            env=env_unv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            end = time.monotonic() + 5
+            while time.monotonic() < end and not (self.run_dir / "hold-state.json").exists():
+                time.sleep(0.02)
+            stop_proc = subprocess.run(self.cmd("stop", "--release"), env=env_unv,
+                                       capture_output=True, text=True, timeout=10)
+            out, err = proc.communicate(timeout=10)
+        self.assertEqual(stop_proc.returncode, 2, (stop_proc.stdout, stop_proc.stderr))
+        self.assertEqual(proc.returncode, 2, (out, err))
+        self.assertEqual(json.loads(stop_proc.stdout)["stop"], "release_unverified")
+        self.assertTrue((self.root / "vm-ep1").exists())
+
+        # 2) Controls against a completed lease fail with Exit 2 and redact paths.
+        for command in (self.cmd("renew", "--add-s", "5"), self.cmd("stop", "--release")):
+            res = subprocess.run(command, env=env_unv, capture_output=True, text=True, timeout=5)
+            self.assertEqual(res.returncode, 2)
+            self.assert_redacted(res.stdout + res.stderr)
+
+        # 3) Concurrent second renewal while a probe holds control.json open is explicitly rejected.
+        self.reset_fake_state()
+        self.run_dir = self.root / "concurrent-renew"
+        env_hold = self.env("hold-probe")
+        with subprocess.Popen(
+            self.start_cmd("--ttl-s", "10", "--grace-s", "2", "--interval-s", "1", "--jitter-s", "0"),
+            env=env_hold, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            end = time.monotonic() + 6
+            while time.monotonic() < end and not (self.root / "probe-in-flight").exists():
+                time.sleep(0.02)
+            self.assertTrue((self.root / "probe-in-flight").exists())
+
+            first_renew = subprocess.Popen(
+                self.cmd("renew", "--add-s", "2"),
+                env=env_hold, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            end2 = time.monotonic() + 3
+            while time.monotonic() < end2 and not (self.run_dir / "control.json").exists():
+                time.sleep(0.02)
+            second_renew = subprocess.run(
+                self.cmd("renew", "--add-s", "1"),
+                env=env_hold, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(second_renew.returncode, 2)
+            self.assertIn("pending", second_renew.stderr.lower())
+
+            (self.root / "release-probe").touch()
+            r1_out, r1_err = first_renew.communicate(timeout=8)
+            self.assertEqual(first_renew.returncode, 0, (r1_out, r1_err))
+            self.assertEqual(json.loads(r1_out)["active_until_s"], 12.0)
+
+            stop_done = subprocess.run(self.cmd("stop"), env=env_hold,
+                                       capture_output=True, text=True, timeout=8)
+            self.assertEqual(stop_done.returncode, 0, stop_done.stderr)
+            proc.communicate(timeout=8)
+
+    def test_probe_errors_respect_http_auth_and_server_liveness(self):
+        for mode in ("http-401", "http-403"):
+            with self.subTest(mode=mode):
+                self.reset_fake_state()
+                self.run_dir = self.root / f"run-{mode}"
+                proc = subprocess.run(
+                    self.start_cmd("--ttl-s", "20", "--grace-s", "0", "--interval-s", "1",
+                                   "--jitter-s", "0", "--max-consecutive-failures", "2"),
+                    env=self.env(mode), capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+                final = json.loads(proc.stdout.splitlines()[-1])
+                self.assertEqual(final["stop"], "auth_failed")
+                self.assertEqual(final["probes_failed"], 1)
+
+        for mode in ("live-404", "live-lost-prune"):
+            with self.subTest(mode=mode):
+                self.reset_fake_state()
+                self.run_dir = self.root / f"run-{mode}"
+                proc = subprocess.run(
+                    self.start_cmd("--ttl-s", "20", "--grace-s", "0", "--interval-s", "1",
+                                   "--jitter-s", "0", "--max-consecutive-failures", "2"),
+                    env=self.env(mode), capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+                final = json.loads(proc.stdout.splitlines()[-1])
+                # Endpoint stayed alive in server inventory -> transient probe_failures, NOT session_lost.
+                self.assertEqual(final["stop"], "probe_failures")
+                self.assertEqual(final["probes_failed"], 2)
+
+    def test_grace_window_preserved_for_stop_probe_and_bounded_probes(self):
+        # 1) stop_probe honors grace_s and allows renew during grace.
+        env_ok = self.env("ok")
+        with subprocess.Popen(
+            self.start_cmd("--ttl-s", "1", "--grace-s", "4", "--interval-s", "1",
+                           "--jitter-s", "0", "--on-expire", "stop_probe"),
+            env=env_ok, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                st = self.run_dir / "hold-state.json"
+                if st.exists() and json.loads(st.read_text()).get("phase") == "grace":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(json.loads((self.run_dir / "hold-state.json").read_text())["phase"], "grace")
+            ren = subprocess.run(self.cmd("renew", "--add-s", "1"), env=env_ok,
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(ren.returncode, 0, ren.stderr)
+            self.assertEqual(json.loads(ren.stdout)["phase"], "active")
+            stop_done = subprocess.run(self.cmd("stop"), env=env_ok,
+                                       capture_output=True, text=True, timeout=5)
+            self.assertEqual(stop_done.returncode, 0)
+            out, err = proc.communicate(timeout=8)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertEqual(self.calls("stop"), [])
+
+        # 2) Slow probe bounded by remaining active window cannot eat the grace window.
+        self.reset_fake_state()
+        self.run_dir = self.root / "bounded-probe-grace"
+        env_slow = self.env("slow-probe")
+        with subprocess.Popen(
+            self.start_cmd("--ttl-s", "2", "--grace-s", "3", "--interval-s", "1",
+                           "--jitter-s", "0", "--probe-timeout-s", "10"),
+            env=env_slow, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            end = time.monotonic() + 6
+            while time.monotonic() < end:
+                st = self.run_dir / "hold-state.json"
+                if st.exists() and json.loads(st.read_text()).get("phase") == "grace":
+                    break
+                time.sleep(0.05)
+            grace_state = json.loads((self.run_dir / "hold-state.json").read_text())
+            self.assertEqual(grace_state["phase"], "grace")
+            self.assertGreater(grace_state["expire_at_s"], grace_state["elapsed_s"])
+            ren = subprocess.run(self.cmd("renew", "--add-s", "5"), env=env_slow,
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(ren.returncode, 0, ren.stderr)
+            stop_done = subprocess.run(self.cmd("stop"), env=env_slow,
+                                       capture_output=True, text=True, timeout=5)
+            self.assertEqual(stop_done.returncode, 0)
+            out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertEqual(self.calls("stop"), [])
+
+    def test_timeout_cleanup_kills_surviving_child_process_group(self):
+        old_path = os.environ.get("PATH", "")
+        old_root = os.environ.get("FAKE_ROOT")
+        old_mode = os.environ.get("TEST_MODE")
+        os.environ["PATH"] = str(self.root)
+        os.environ["FAKE_ROOT"] = str(self.root)
+        os.environ["TEST_MODE"] = "orphan-child"
+        try:
+            code, _, err = asyncio.run(
+                hold.run_cli(self.session_cfg, "exec", "-s", self.session_name,
+                             input_text="x\n", timeout=0.35, term_grace=0.15)
+            )
+        finally:
+            os.environ["PATH"] = old_path
+            if old_root is None:
+                os.environ.pop("FAKE_ROOT", None)
+            else:
+                os.environ["FAKE_ROOT"] = old_root
+            if old_mode is None:
+                os.environ.pop("TEST_MODE", None)
+            else:
+                os.environ["TEST_MODE"] = old_mode
+        self.assertIsNone(code)
+        self.assertEqual(err, "TIMEOUT")
+        time.sleep(0.75)
+        self.assertFalse((self.root / "delayed-child-marker").exists())
+
+    def test_status_error_before_state_exists_omits_private_path(self):
+        self.run_dir.mkdir(mode=0o700)
+        proc = subprocess.run(self.cmd("status"), env=self.env("ok"),
+                              capture_output=True, text=True, timeout=5)
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assert_redacted(proc.stdout + proc.stderr)
+
     def test_on_expire_stop_probe_keeps_gpu_intact(self):
         proc = subprocess.run(
-            self.start_cmd("--ttl-s", "2", "--grace-s", "5", "--interval-s", "1",
+            self.start_cmd("--ttl-s", "1", "--grace-s", "1", "--interval-s", "1",
                            "--jitter-s", "0", "--on-expire", "stop_probe"),
             env=self.env("ok"), capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        final = json.loads(proc.stdout.splitlines()[-1])
+        reports = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertTrue(any(r["phase"] == "grace" and not r["done"] for r in reports))
+        final = reports[-1]
         self.assertEqual(final["stop"], "expired_stop_probe")
         self.assertFalse(final["released"])
         self.assertEqual(self.calls("stop"), [])
@@ -267,7 +573,6 @@ class HoldCliTests(unittest.TestCase):
             end = time.monotonic() + 5
             while time.monotonic() < end and not (self.run_dir / "hold-state.json").exists():
                 time.sleep(0.05)
-            # Simulate caller starting rework during hold/grace window.
             now_stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self.write_caller_config(running="exec(rework.py)", last_execution=["rework.py", None, now_stamp])
             out, err = proc.communicate(timeout=10)
@@ -321,8 +626,8 @@ class HoldCliTests(unittest.TestCase):
     def test_session_lost_and_auth_eof_stop_immediately(self):
         for mode, expected_stop in (("lost-mid-hold", "session_lost"), ("auth-eof", "auth_failed")):
             with self.subTest(mode=mode):
+                self.reset_fake_state()
                 self.run_dir = self.root / f"run-{mode}"
-                (self.root / "vm-ep1").touch()
                 proc = subprocess.run(
                     self.start_cmd("--ttl-s", "20", "--grace-s", "0", "--interval-s", "1", "--jitter-s", "0"),
                     env=self.env(mode), capture_output=True, text=True, timeout=15,
@@ -344,14 +649,14 @@ class HoldCliTests(unittest.TestCase):
                 if state_path.exists() and json.loads(state_path.read_text()).get("phase") == "grace":
                     break
                 time.sleep(0.05)
-            subprocess.run(self.cmd("renew", "--add-s", "10"), env=self.env("ok"), check=True, timeout=5)
-            end = time.monotonic() + 5
-            while time.monotonic() < end:
-                state = json.loads((self.run_dir / "hold-state.json").read_text())
-                if state["renews"] == 1 and state["phase"] == "active":
-                    break
-                time.sleep(0.05)
-            subprocess.run(self.cmd("stop", "--release"), env=self.env("ok"), check=True, timeout=5)
+            ren = subprocess.run(self.cmd("renew", "--add-s", "10"), env=self.env("ok"),
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(ren.returncode, 0, ren.stderr)
+            self.assertEqual(json.loads(ren.stdout)["phase"], "active")
+            stop_proc = subprocess.run(self.cmd("stop", "--release"), env=self.env("ok"),
+                                       capture_output=True, text=True, timeout=8)
+            self.assertEqual(stop_proc.returncode, 0, stop_proc.stderr)
+            self.assertEqual(json.loads(stop_proc.stdout)["stop"], "user_released")
             out, err = proc.communicate(timeout=10)
         self.assertEqual(proc.returncode, 0, (out, err))
         final = json.loads(out.splitlines()[-1])
@@ -396,6 +701,7 @@ class HoldCliTests(unittest.TestCase):
                                       capture_output=True, text=True, timeout=5)
                 self.assertEqual(proc.returncode, 2)
                 self.assertNotIn("Traceback", proc.stderr)
+                self.assert_redacted(proc.stdout + proc.stderr)
                 self.assertFalse(self.run_dir.exists())
 
 

@@ -22,11 +22,10 @@ HOLD_KEYS = frozenset({
     "probe_timeout_s", "max_consecutive_failures", "on_expire", "skip_if_busy",
 })
 AUTH_FATAL_RE = re.compile(
-    r"Unauthorized|Forbidden|invalid_grant|To authorize colab-cli|"
-    r"Enter the authorization code|EOFError",
+    r"\bHTTP 40[13]\b|Unauthorized|Forbidden|invalid_grant|"
+    r"To authorize colab-cli|Enter the authorization code|EOFError",
     re.I,
 )
-LOST_RE = re.compile(r"appears to be lost|Session '[^']+' not found|\bHTTP 404\b", re.I)
 
 
 def nonnegative(x):
@@ -105,7 +104,7 @@ def parse_last_execution_ts(last_execution):
 
 def write_private_json(path, data):
     """Atomically write an owner-only (0o600) JSON file."""
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -115,6 +114,19 @@ def write_private_json(path, data):
             tmp.unlink()
         raise
     tmp.replace(path)
+
+
+def create_exclusive_json(path, data):
+    """Atomically create a new 0o600 JSON file; raise FileExistsError if it exists."""
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2) + "\n")
+        os.link(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def sync_probe_config(src_path, dst_path, session_name):
@@ -141,8 +153,56 @@ def sync_probe_config(src_path, dst_path, session_name):
     return probe_entry
 
 
+def process_group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+async def terminate_process_group(proc, term_grace):
+    """Terminate the entire process group with SIGTERM, then SIGKILL any survivors."""
+    pgid = proc.pid
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, term_grace)
+    while True:
+        if proc.returncode is None:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(proc.wait(), min(0.05, remaining))
+        if proc.returncode is not None and not process_group_alive(pgid):
+            break
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(0.02)
+    if proc.returncode is None or process_group_alive(pgid):
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
+    if proc.returncode is None:
+        await proc.wait()
+
+
 async def run_cli(path, *args, input_text=None, timeout=30, term_grace=2.0):
-    """Run colab CLI with separate stdout/stderr and SIGTERM -> SIGKILL cleanup."""
+    """Run colab CLI with separate stdout/stderr and full process-group cleanup."""
     env = dict(os.environ, COLAB_CLI_ASSIGN_RETRIES="0", NO_COLOR="1", COLUMNS="240")
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -157,15 +217,7 @@ async def run_cli(path, *args, input_text=None, timeout=30, term_grace=2.0):
         try:
             out, err = await asyncio.wait_for(proc.communicate(payload), timeout)
         except asyncio.TimeoutError:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    os.killpg(proc.pid, signal.SIGTERM)
-                try:
-                    await asyncio.wait_for(proc.wait(), term_grace)
-                except asyncio.TimeoutError:
-                    with contextlib.suppress(ProcessLookupError, OSError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    await proc.wait()
+            await terminate_process_group(proc, term_grace)
             return None, "", "TIMEOUT"
         return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
     except OSError:
@@ -181,14 +233,29 @@ def is_auth_error(text):
     return bool(AUTH_FATAL_RE.search(text or ""))
 
 
-def is_lost_error(text):
-    return bool(LOST_RE.search(text or ""))
+def exit_code_for_stop(stop_reason):
+    if stop_reason == "release_unverified":
+        return 2
+    if stop_reason in ("user_stop", "user_released", "expired_stop_probe",
+                       "expired_released", "expired_active"):
+        return 0
+    return 1
+
+
+def map_release_outcome(outcome, released_reason):
+    if outcome == "released":
+        return released_reason
+    if outcome == "already_gone":
+        return "session_lost"
+    if outcome == "auth_failed":
+        return "auth_failed"
+    return "release_unverified"
 
 
 class HoldLease:
     """Two-stage bounded keep-alive controller (active -> grace -> guarded expiry)."""
 
-    def __init__(self, directory, session_config, session_name, policy, *, seed=None, tick_s=0.25):
+    def __init__(self, directory, session_config, session_name, policy, *, seed=None, tick_s=0.1):
         self.directory = Path(directory)
         self.session_config = Path(session_config)
         self.session_name = session_name
@@ -196,12 +263,14 @@ class HoldLease:
         self.rng = Random(seed)
         self.tick_s = tick_s
         self.probe_config = self.directory / "probe-cli.json"
+        self.control_path = self.directory / "control.json"
+        self.pid_path = self.directory / "controller.pid"
         self.endpoint = None
         self.baseline_last_exec = None
         self.caller_active_seen = False
         self.phase = "active"
         self.active_until_s = float(self.policy["ttl_s"])
-        self.grace_s = float(self.policy["grace_s"]) if self.policy["on_expire"] == "release" else 0.0
+        self.grace_s = float(self.policy["grace_s"])
         self.expire_at_s = self.active_until_s + self.grace_s
         self.next_probe_s = 0.0
         self.probes_ok = 0
@@ -212,7 +281,6 @@ class HoldLease:
         self.released = False
         self.stop_reason = None
         self.events = []
-        self.seen_renew_ids = set()
         self.interrupted = False
         self.start_mono = time.monotonic()
 
@@ -268,50 +336,119 @@ class HoldLease:
             self.caller_active_seen = True
         return entry
 
-    def check_control_files(self, t):
-        stop_file = self.directory / "stop.json"
-        if stop_file.exists():
-            try:
-                data = json.loads(stop_file.read_text())
-            except (OSError, ValueError):
-                data = {}
-            return ("stop", bool(data.get("release")))
-        renew_file = self.directory / "renew.json"
-        if renew_file.exists():
-            try:
-                data = json.loads(renew_file.read_text())
-            except (OSError, ValueError):
-                data = None
-            if isinstance(data, dict) and data.get("id") not in self.seen_renew_ids:
-                add_s = data.get("add_s")
-                if positive(add_s):
-                    self.seen_renew_ids.add(data.get("id"))
-                    return ("renew", add_s)
-        return None
+    def read_control(self):
+        if not self.control_path.exists():
+            return None
+        try:
+            data = json.loads(self.control_path.read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+            return None
+        return data
 
-    async def safe_release(self):
-        """Verify exact (session, endpoint) ownership before stopping and confirm removal."""
+    def ack_control(self, req, exit_code):
+        ack_path = self.directory / f"ack-{req['id']}.json"
+        ack = dict(
+            id=req["id"],
+            command=req.get("command"),
+            exit_code=exit_code,
+            phase=self.phase,
+            stop=self.stop_reason,
+            released=self.released,
+            renews=self.renews,
+            active_until_s=round(self.active_until_s, 3),
+            expire_at_s=round(self.expire_at_s, 3),
+        )
+        write_private_json(ack_path, ack)
+        with contextlib.suppress(OSError):
+            self.control_path.unlink()
+
+    def apply_renew(self, t, req):
+        add_s = req.get("add_s")
+        if not positive(add_s):
+            self.ack_control(req, 2)
+            return False
+        self.renews += 1
+        self.active_until_s = max(self.active_until_s, t) + add_s
+        self.expire_at_s = self.active_until_s + self.grace_s
+        was_grace = self.phase == "grace"
+        self.phase = "active"
+        cur = read_session_entry(self.session_config, self.session_name)
+        if cur is not None:
+            self.baseline_last_exec = cur.get("last_execution")
+        self.caller_active_seen = False
+        if was_grace or self.next_probe_s <= t:
+            self.next_probe_s = t + self.next_interval()
+        self.emit(t, "renewed", add_s=add_s, active_until_s=round(self.active_until_s, 3),
+                  expire_at_s=round(self.expire_at_s, 3))
+        print(json.dumps(self.save(done=False)), flush=True)
+        self.ack_control(req, 0)
+        return True
+
+    async def safe_release(self, *, guard_auto=False):
+        """Verify exact (session, endpoint) ownership before stopping and confirm removal.
+
+        When guard_auto is True (automatic expiry), rechecks caller binding, activity,
+        and pending control requests immediately after the ownership query before
+        issuing a remote stop.
+        """
         entry = sync_probe_config(self.session_config, self.probe_config, self.session_name)
         if entry is None or entry.get("endpoint") != self.endpoint:
-            return "unverified"
+            return ("unverified", None)
         rows, text = await query_sessions(self.probe_config)
         if is_auth_error(text):
-            return "auth_failed"
+            return ("auth_failed", None)
         if rows is None:
-            return "unverified"
+            return ("unverified", None)
         if self.endpoint not in rows:
-            return "already_gone"
+            return ("already_gone", None)
         if rows.get(self.endpoint) != self.session_name:
-            return "unverified"
+            return ("unverified", None)
+
+        if guard_auto:
+            if self.interrupted:
+                return ("interrupted", None)
+            pending_req = self.read_control()
+            if pending_req is not None:
+                return ("control", pending_req)
+            rechecked = self.observe_caller_activity()
+            if rechecked is None or rechecked.get("endpoint") != self.endpoint:
+                return ("unverified", None)
+            if self.caller_active_seen:
+                return ("active", None)
+
         code, _, _ = await run_cli(self.probe_config, "stop", "-s", self.endpoint, timeout=45)
         after, _ = await query_sessions(self.probe_config)
         if code == 0 and after is not None and self.endpoint not in after:
             self.released = True
-            return "released"
-        return "unverified"
+            return ("released", None)
+        return ("unverified", None)
+
+    async def handle_control(self, t, req):
+        cmd = req.get("command")
+        if cmd == "renew":
+            self.apply_renew(t, req)
+            return False
+        if cmd == "stop":
+            if req.get("release"):
+                outcome, _ = await self.safe_release(guard_auto=False)
+                self.stop_reason = map_release_outcome(outcome, "user_released")
+                self.emit(self.elapsed(), "stop_requested", release=True, outcome=outcome)
+            else:
+                self.stop_reason = "user_stop"
+                self.emit(t, "stop_requested", release=False)
+            self.ack_control(req, exit_code_for_stop(self.stop_reason))
+            return True
+        self.ack_control(req, 2)
+        return False
 
     async def run_probe(self):
         t = self.elapsed()
+        remaining_active = self.active_until_s - t
+        if remaining_active <= 0:
+            return
+
         entry = self.observe_caller_activity()
         if entry is None:
             rows, text = await query_sessions(self.probe_config)
@@ -346,20 +483,22 @@ class HoldLease:
             return
 
         started = self.elapsed()
-        timeout_s = self.policy["probe_timeout_s"]
+        configured_timeout = float(self.policy["probe_timeout_s"])
+        bounded_by_window = remaining_active < configured_timeout
+        effective_timeout = min(configured_timeout, remaining_active)
         if self.policy["mode"] == "exec":
-            inner_timeout = min(20, max(1, timeout_s - 10)) if timeout_s > 10 else max(1, timeout_s)
+            inner_timeout = min(20, max(1, int(effective_timeout) - 10)) if effective_timeout > 10 else max(1, int(effective_timeout))
             code, out, err = await run_cli(
                 self.probe_config, "exec", "-s", self.session_name,
                 "--timeout", str(inner_timeout),
                 input_text="print('KA_OK')\n",
-                timeout=timeout_s,
+                timeout=effective_timeout,
             )
             ok = code == 0 and "KA_OK" in out.splitlines()
         else:
             code, out, err = await run_cli(
                 self.probe_config, "status", "-s", self.session_name,
-                timeout=timeout_s,
+                timeout=effective_timeout,
             )
             ok = code == 0 and self.session_name in out
         duration_s = round(self.elapsed() - started, 3)
@@ -372,20 +511,25 @@ class HoldLease:
             self.next_probe_s = self.elapsed() + self.next_interval()
             return
 
+        if code is None and bounded_by_window and self.elapsed() >= self.active_until_s:
+            self.emit(self.elapsed(), "probe_stopped_for_grace", duration_s=duration_s)
+            return
+
         if is_auth_error(combined):
             self.probes_failed += 1
             self.stop_reason = "auth_failed"
             self.emit(self.elapsed(), "probe_failed", duration_s=duration_s, reason="auth_failed")
             return
 
-        # Verify server liveness before treating a failure as transient.
+        # Re-sync probe config before liveness query in case exec pruned local state.
+        sync_probe_config(self.session_config, self.probe_config, self.session_name)
         rows, sess_text = await query_sessions(self.probe_config)
         if is_auth_error(sess_text):
             self.probes_failed += 1
             self.stop_reason = "auth_failed"
             self.emit(self.elapsed(), "probe_failed", duration_s=duration_s, reason="auth_failed")
             return
-        if is_lost_error(combined) or (rows is not None and self.endpoint not in rows):
+        if rows is not None and self.endpoint not in rows:
             self.probes_failed += 1
             self.stop_reason = "session_lost"
             self.emit(self.elapsed(), "probe_failed", duration_s=duration_s, reason="session_lost")
@@ -400,11 +544,13 @@ class HoldLease:
             return
         self.next_probe_s = self.elapsed() + self.next_interval()
 
-    def cleanup_probe_files(self):
+    def cleanup_runtime_files(self):
         for suffix in ("", ".lock", ".tmp"):
             target = self.probe_config.with_name(self.probe_config.name + suffix)
             with contextlib.suppress(OSError):
                 target.unlink()
+        with contextlib.suppress(OSError):
+            self.pid_path.unlink()
 
     async def run(self):
         entry = read_session_entry(self.session_config, self.session_name)
@@ -414,6 +560,7 @@ class HoldLease:
         self.baseline_last_exec = entry.get("last_execution")
         self.directory.mkdir(mode=0o700)
         try:
+            write_private_json(self.pid_path, {"pid": os.getpid()})
             sync_probe_config(self.session_config, self.probe_config, self.session_name)
             rows, text = await query_sessions(self.probe_config)
             if is_auth_error(text):
@@ -439,72 +586,49 @@ class HoldLease:
                     self.emit(t, "stop_requested", reason="signal")
                     break
 
-                ctrl = self.check_control_files(t)
-                if ctrl:
-                    cmd, val = ctrl
-                    if cmd == "stop":
-                        if val:
-                            outcome = await self.safe_release()
-                            if outcome == "released":
-                                self.stop_reason = "user_released"
-                            elif outcome == "already_gone":
-                                self.stop_reason = "session_lost"
-                            elif outcome == "auth_failed":
-                                self.stop_reason = "auth_failed"
-                            else:
-                                self.stop_reason = "release_unverified"
-                            self.emit(self.elapsed(), "stop_requested", release=True, outcome=outcome)
-                        else:
-                            self.stop_reason = "user_stop"
-                            self.emit(t, "stop_requested", release=False)
+                req = self.read_control()
+                if req is not None:
+                    should_stop = await self.handle_control(t, req)
+                    if should_stop:
                         break
-                    if cmd == "renew":
-                        self.renews += 1
-                        self.active_until_s = max(self.active_until_s, t) + val
-                        self.expire_at_s = self.active_until_s + self.grace_s
-                        was_grace = self.phase == "grace"
-                        self.phase = "active"
-                        cur = read_session_entry(self.session_config, self.session_name)
-                        if cur is not None:
-                            self.baseline_last_exec = cur.get("last_execution")
-                        self.caller_active_seen = False
-                        if was_grace or self.next_probe_s <= t:
-                            self.next_probe_s = t + self.next_interval()
-                        self.emit(t, "renewed", add_s=val, active_until_s=round(self.active_until_s, 3),
-                                  expire_at_s=round(self.expire_at_s, 3))
-                        print(json.dumps(self.save(done=False)), flush=True)
-                        continue
+                    continue
 
                 self.observe_caller_activity()
 
                 if self.phase == "active" and t >= self.active_until_s:
+                    if self.grace_s > 0:
+                        self.phase = "grace"
+                        self.expire_at_s = max(self.expire_at_s, t + self.grace_s)
+                        self.emit(t, "enter_grace", expire_at_s=round(self.expire_at_s, 3))
+                        print(json.dumps(self.save(done=False)), flush=True)
+                        continue
+                    self.phase = "grace"
+
+                if self.phase == "grace" and t >= self.expire_at_s:
                     if self.policy["on_expire"] == "stop_probe":
                         self.stop_reason = "expired_stop_probe"
                         self.emit(t, "expired", action_taken="stop_probe")
                         break
-                    if self.grace_s > 0:
-                        self.phase = "grace"
-                        self.emit(t, "enter_grace", release_at_s=round(self.expire_at_s, 3))
-                        print(json.dumps(self.save(done=False)), flush=True)
-                        continue
-                    # grace_s == 0: fall through to immediate guarded release.
-                    self.phase = "grace"
-
-                if self.phase == "grace" and t >= self.expire_at_s:
                     self.observe_caller_activity()
                     if self.caller_active_seen:
                         self.stop_reason = "expired_active"
                         self.emit(t, "release_skipped", reason="session_active")
                         break
-                    outcome = await self.safe_release()
-                    if outcome == "released":
-                        self.stop_reason = "expired_released"
-                    elif outcome == "already_gone":
-                        self.stop_reason = "session_lost"
-                    elif outcome == "auth_failed":
-                        self.stop_reason = "auth_failed"
-                    else:
-                        self.stop_reason = "release_unverified"
+                    outcome, pending_req = await self.safe_release(guard_auto=True)
+                    if outcome == "control":
+                        should_stop = await self.handle_control(self.elapsed(), pending_req)
+                        if should_stop:
+                            break
+                        continue
+                    if outcome == "interrupted":
+                        self.stop_reason = "user_stop"
+                        self.emit(self.elapsed(), "stop_requested", reason="signal")
+                        break
+                    if outcome == "active":
+                        self.stop_reason = "expired_active"
+                        self.emit(self.elapsed(), "release_skipped", reason="session_active")
+                        break
+                    self.stop_reason = map_release_outcome(outcome, "expired_released")
                     self.emit(self.elapsed(), "expired", action_taken=outcome)
                     break
 
@@ -518,14 +642,78 @@ class HoldLease:
                 await asyncio.sleep(self.tick_s)
 
             print(json.dumps(self.save(done=True)), flush=True)
-            if self.stop_reason == "release_unverified":
-                return 2
-            if self.stop_reason in ("user_stop", "user_released", "expired_stop_probe",
-                                    "expired_released", "expired_active"):
-                return 0
-            return 1
+            return exit_code_for_stop(self.stop_reason)
         finally:
-            self.cleanup_probe_files()
+            self.cleanup_runtime_files()
+
+
+def send_control(directory, payload, parser):
+    """Send one exclusive control request and wait for controller acknowledgement."""
+    if not directory.is_dir():
+        parser.error("Run directory does not exist.")
+    state_file = directory / "hold-state.json"
+    try:
+        state = json.loads(state_file.read_text())
+    except (OSError, ValueError):
+        parser.error("Hold state is unavailable or invalid.")
+    if not isinstance(state, dict) or "done" not in state:
+        parser.error("Hold state is unavailable or invalid.")
+    if state.get("done") is True:
+        parser.error("Hold lease is already finished.")
+
+    pid_file = directory / "controller.pid"
+    controller_pid = None
+    try:
+        controller_pid = json.loads(pid_file.read_text()).get("pid")
+    except (OSError, ValueError):
+        controller_pid = None
+    if not positive(controller_pid) or not pid_alive(controller_pid):
+        parser.error("Hold controller is not running.")
+
+    req_id = uuid.uuid4().hex
+    req = dict(payload, id=req_id)
+    control_path = directory / "control.json"
+    ack_path = directory / f"ack-{req_id}.json"
+    try:
+        create_exclusive_json(control_path, req)
+    except FileExistsError:
+        parser.error("Another control request is already pending.")
+    except OSError:
+        parser.error("Could not submit control request.")
+
+    deadline = time.monotonic() + 120.0
+    while time.monotonic() < deadline:
+        if ack_path.exists():
+            try:
+                ack = json.loads(ack_path.read_text())
+            except (OSError, ValueError):
+                parser.error("Invalid controller acknowledgement.")
+            with contextlib.suppress(OSError):
+                ack_path.unlink()
+            print(json.dumps(ack, indent=2))
+            return int(ack.get("exit_code", 2))
+        try:
+            cur_state = json.loads(state_file.read_text())
+        except (OSError, ValueError):
+            cur_state = {}
+        if cur_state.get("done") is True or not pid_alive(controller_pid):
+            # One final check in case the ack was written right before controller exit.
+            if ack_path.exists():
+                continue
+            try:
+                if json.loads(control_path.read_text()).get("id") == req_id:
+                    control_path.unlink()
+            except (OSError, ValueError):
+                pass
+            parser.error("Hold lease ended before applying the control request.")
+        time.sleep(0.05)
+
+    try:
+        if json.loads(control_path.read_text()).get("id") == req_id:
+            control_path.unlink()
+    except (OSError, ValueError):
+        pass
+    parser.error("Timed out waiting for hold controller acknowledgement.")
 
 
 def main():
@@ -569,32 +757,26 @@ def main():
         state_file = directory / "hold-state.json"
         try:
             data = json.loads(state_file.read_text())
-        except (OSError, ValueError) as exc:
-            parser.error(f"Invalid hold state: {exc}")
+        except (OSError, ValueError):
+            parser.error("Hold state is unavailable or invalid.")
         if not isinstance(data, dict) or "done" not in data or "phase" not in data:
-            parser.error("Expected a hold-state.json produced by hold.py start")
+            parser.error("Expected a hold-state.json produced by hold.py start.")
         print(json.dumps(data, indent=2))
         return 0
 
     if args.command == "stop":
-        if not directory.is_dir():
-            parser.error(f"Run directory does not exist: {directory}")
-        write_private_json(directory / "stop.json", {"release": bool(args.release)})
-        return 0
+        return send_control(directory, {"command": "stop", "release": bool(args.release)}, parser)
 
     if args.command == "renew":
-        if not directory.is_dir():
-            parser.error(f"Run directory does not exist: {directory}")
         add_s = args.add_s if args.add_s is not None else args.add_min * 60
         if not positive(add_s):
-            parser.error("Renewal duration must be a positive integer")
-        write_private_json(directory / "renew.json", {"id": uuid.uuid4().hex, "add_s": add_s})
-        return 0
+            parser.error("Renewal duration must be a positive integer.")
+        return send_control(directory, {"command": "renew", "add_s": add_s}, parser)
 
     if args.ttl_s is not None and args.ttl_min is not None:
-        parser.error("Use only one of --ttl-s and --ttl-min")
+        parser.error("Use only one of --ttl-s and --ttl-min.")
     if args.grace_s is not None and args.grace_min is not None:
-        parser.error("Use only one of --grace-s and --grace-min")
+        parser.error("Use only one of --grace-s and --grace-min.")
 
     overrides = {
         "mode": args.mode,
@@ -609,9 +791,9 @@ def main():
     }
     policy = load_hold(args.config, parser, overrides=overrides)
     if read_session_entry(args.session_config, args.session) is None:
-        parser.error("Session not found in --session-config or missing endpoint")
+        parser.error("Session not found in --session-config or missing endpoint.")
     if directory.exists():
-        parser.error(f"Run directory already exists: {directory}")
+        parser.error("Run directory already exists.")
 
     lease = HoldLease(directory, args.session_config.absolute(), args.session, policy)
 
