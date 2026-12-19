@@ -58,7 +58,11 @@ def parse_hold(config):
 
 def load_hold(path, parser, overrides=None):
     try:
-        config = json.loads(path.read_text())
+        raw = path.read_text()
+    except OSError:
+        parser.error("Invalid configuration: could not read configuration file.")
+    try:
+        config = json.loads(raw)
         if overrides:
             if not isinstance(config, dict) or not isinstance(config.get("hold"), dict):
                 raise ValueError("hold must be an object")
@@ -68,7 +72,7 @@ def load_hold(path, parser, overrides=None):
                     merged[key] = value
             config = dict(config, hold=merged)
         return parse_hold(config)
-    except (OSError, KeyError, TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError) as exc:
         parser.error(f"Invalid configuration: {exc}")
 
 
@@ -451,7 +455,11 @@ class HoldLease:
 
         entry = self.observe_caller_activity()
         if entry is None:
-            rows, text = await query_sessions(self.probe_config)
+            lookup_budget = self.active_until_s - self.elapsed()
+            if lookup_budget <= 0:
+                self.emit(self.elapsed(), "probe_stopped_for_grace", duration_s=0.0)
+                return
+            rows, text = await query_sessions(self.probe_config, timeout=min(30.0, lookup_budget))
             if is_auth_error(text):
                 self.stop_reason = "auth_failed"
             elif rows is not None and self.endpoint not in rows:
@@ -521,9 +529,17 @@ class HoldLease:
             self.emit(self.elapsed(), "probe_failed", duration_s=duration_s, reason="auth_failed")
             return
 
-        # Re-sync probe config before liveness query in case exec pruned local state.
+        # Re-sync probe config and bound liveness lookup by remaining active budget.
+        lookup_budget = self.active_until_s - self.elapsed()
+        if lookup_budget <= 0:
+            self.emit(self.elapsed(), "probe_stopped_for_grace", duration_s=duration_s)
+            return
         sync_probe_config(self.session_config, self.probe_config, self.session_name)
-        rows, sess_text = await query_sessions(self.probe_config)
+        lookup_bounded = lookup_budget < 30.0
+        rows, sess_text = await query_sessions(self.probe_config, timeout=min(30.0, lookup_budget))
+        if rows is None and lookup_bounded and self.elapsed() >= self.active_until_s:
+            self.emit(self.elapsed(), "probe_stopped_for_grace", duration_s=round(self.elapsed() - started, 3))
+            return
         if is_auth_error(sess_text):
             self.probes_failed += 1
             self.stop_reason = "auth_failed"
@@ -598,7 +614,6 @@ class HoldLease:
                 if self.phase == "active" and t >= self.active_until_s:
                     if self.grace_s > 0:
                         self.phase = "grace"
-                        self.expire_at_s = max(self.expire_at_s, t + self.grace_s)
                         self.emit(t, "enter_grace", expire_at_s=round(self.expire_at_s, 3))
                         print(json.dumps(self.save(done=False)), flush=True)
                         continue

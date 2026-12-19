@@ -42,6 +42,8 @@ if verb == "sessions":
         end = time.monotonic() + 10
         while not (root / "resume-expiry-sessions").exists() and time.monotonic() < end:
             time.sleep(0.02)
+    if mode == "slow-failure-sessions" and sn == 2:
+        time.sleep(3)
     if mode == "stderr-warning":
         print("Warning: Keyring 'login' is locked.", file=sys.stderr)
     if mode == "bad-inventory":
@@ -124,7 +126,7 @@ elif verb == "exec":
     if mode == "timeout-then-recover" and n <= 2:
         time.sleep(5)
         sys.exit(0)
-    if mode == "always-fail":
+    if mode in ("always-fail", "slow-failure-sessions"):
         print("Temporary kernel error PRIVATE_TEST_OUTPUT", file=sys.stderr)
         sys.exit(1)
     print("KA_OK")
@@ -542,6 +544,53 @@ class HoldCliTests(unittest.TestCase):
         time.sleep(0.75)
         self.assertFalse((self.root / "delayed-child-marker").exists())
 
+    def test_failed_probe_slow_inventory_cannot_extend_lease_and_allows_grace_renew(self):
+        # 1) No renewal: delayed failure-path sessions lookup is capped by active_until_s
+        #    and cannot push expire_at_s past the initial ttl_s + grace_s (3.0s).
+        proc = subprocess.run(
+            self.start_cmd("--ttl-s", "2", "--grace-s", "1", "--interval-s", "1", "--jitter-s", "0"),
+            env=self.env("slow-failure-sessions"), capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        reports = [json.loads(line) for line in proc.stdout.splitlines()]
+        initial_expiry = reports[0]["expire_at_s"]
+        grace_reports = [r for r in reports if r["phase"] == "grace" and not r["done"]]
+        self.assertEqual(len(grace_reports), 1)
+        self.assertEqual(grace_reports[0]["expire_at_s"], initial_expiry)
+        self.assertLess(grace_reports[0]["elapsed_s"], initial_expiry)
+        final = reports[-1]
+        self.assertEqual(final["expire_at_s"], initial_expiry)
+        self.assertEqual(final["stop"], "expired_released")
+        self.assertTrue(final["released"])
+
+        # 2) Renewal during grace still succeeds after a bounded failure-path lookup.
+        self.reset_fake_state()
+        self.run_dir = self.root / "slow-failure-sessions-renew"
+        env = self.env("slow-failure-sessions")
+        with subprocess.Popen(
+            self.start_cmd("--ttl-s", "2", "--grace-s", "3", "--interval-s", "1", "--jitter-s", "0"),
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            end = time.monotonic() + 6
+            while time.monotonic() < end:
+                st = self.run_dir / "hold-state.json"
+                if st.exists() and json.loads(st.read_text()).get("phase") == "grace":
+                    break
+                time.sleep(0.05)
+            grace_state = json.loads((self.run_dir / "hold-state.json").read_text())
+            self.assertEqual(grace_state["phase"], "grace")
+            self.assertEqual(grace_state["expire_at_s"], 5.0)
+            ren = subprocess.run(self.cmd("renew", "--add-s", "5"), env=env,
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(ren.returncode, 0, ren.stderr)
+            self.assertEqual(json.loads(ren.stdout)["phase"], "active")
+            stop_done = subprocess.run(self.cmd("stop"), env=env,
+                                       capture_output=True, text=True, timeout=5)
+            self.assertEqual(stop_done.returncode, 0, stop_done.stderr)
+            out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        self.assertEqual(self.calls("stop"), [])
+
     def test_status_error_before_state_exists_omits_private_path(self):
         self.run_dir.mkdir(mode=0o700)
         proc = subprocess.run(self.cmd("status"), env=self.env("ok"),
@@ -549,6 +598,14 @@ class HoldCliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertNotIn("Traceback", proc.stderr)
         self.assert_redacted(proc.stdout + proc.stderr)
+        missing_cfg = self.root / "missing-PRIVATE-SENTINEL.json"
+        proc_cfg = subprocess.run(
+            self.start_cmd("--config", str(missing_cfg)),
+            env=self.env("ok"), capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(proc_cfg.returncode, 2)
+        self.assertNotIn("Traceback", proc_cfg.stderr)
+        self.assert_redacted(proc_cfg.stdout + proc_cfg.stderr)
 
     def test_on_expire_stop_probe_keeps_gpu_intact(self):
         proc = subprocess.run(
