@@ -70,15 +70,15 @@ class Race:
         self.unbound_first = False
         self.blocked, self.review = set(), []
         self.cooldown, self.route_failures = Counter(), Counter()
-        self.global_failures = Counter()
+        self.global_counts, self.global_waves = Counter(), Counter()
         self.route_wave_t, self.global_wave_t = {}, {}
-        self.final_inventory_ok = True
+        self.final_inventory = None
         self.stop_reason = self.winner = None
         self.starts = self.next_start = 0
 
     @property
     def needs_review(self):
-        return bool(self.review) or not self.final_inventory_ok
+        return bool(self.review) or self.final_inventory in ("query_failed", "unexpected_sessions")
 
     def set_baseline(self, endpoints):
         self.baseline = set(endpoints)
@@ -95,12 +95,12 @@ class Race:
         if attempt not in self.review:
             self.review.append(attempt)
 
-    def record_final_inventory(self, t, ok, unowned_attempts=()):
-        if ok:
+    def record_final_inventory(self, t, status, review_attempts=()):
+        self.final_inventory = status
+        if status in ("ok", "skipped"):
             return
-        self.final_inventory_ok = False
-        attempts = list(unowned_attempts)
-        self.emit(t, "final_inventory_review", attempts=attempts)
+        attempts = list(review_attempts)
+        self.emit(t, "final_inventory_review", status=status, attempts=attempts)
         for attempt in attempts:
             self.flag_review(attempt)
 
@@ -187,7 +187,7 @@ class Race:
                 return "keep"
             self.emit(t, "release_intent", attempt=attempt)
             return "release_intent"
-        if kind == "uncertain" or (kind == "transient" and e.get("reconciled") is False):
+        if kind == "uncertain":
             self.flag_review(attempt)
             self.freeze(t, "reconcile_required")
             return "review"
@@ -203,12 +203,13 @@ class Race:
                 same_wave = route in self.route_wave_t and started <= self.route_wave_t[route]
             elif not self.stop_reason:
                 same_wave = kind in self.global_wave_t and started <= self.global_wave_t[kind]
-                if not same_wave:
-                    limit = kind + "_limit"
-                    self.global_failures[kind] += 1
+                limit = kind + "_limit"
+                self.global_counts[kind] += 1
+                if self.global_counts[kind] >= self.p[limit]:
+                    self.freeze(t, limit)
+                elif not same_wave:
+                    self.global_waves[kind] += 1
                     self.global_wave_t[kind] = t
-                    if self.global_failures[kind] >= self.p[limit]:
-                        self.freeze(t, limit)
             if self.stop_reason or self.starts >= self.p["max_starts"]:
                 self.emit(t, "backoff_skipped", attempt=attempt, reason=self.stop_reason or "budget")
                 return None
@@ -231,7 +232,7 @@ class Race:
             if same_wave and self.next_start > t:
                 self.emit(t, "backoff_skipped", attempt=attempt, reason="same_wave")
                 return
-            pause = self.delay(kind + "_wait_s", self.global_failures[kind])
+            pause = self.delay(kind + "_wait_s", self.global_waves[kind])
             self.next_start = max(self.next_start, t + pause)
             self.emit(t, "global_wait", until=self.next_start)
 
@@ -256,6 +257,7 @@ def summarize(state):
                 first_start_s=first.get("start_s"), starts=state["starts"], winner=winner,
                 stop=state["stop"], done=state["done"], pending=state["pending"],
                 released=state["released"], review=state["review"],
+                final_inventory=state.get("final_inventory"),
                 finished_s=state["elapsed_s"] if state["done"] else None,
                 attempts=list(attempts.values()))
 

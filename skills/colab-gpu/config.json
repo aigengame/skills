@@ -14,7 +14,7 @@
     ],
     "parallel": 3,
     "deadline_s": 600,
-    "max_starts": 48,
+    "max_starts": 24,
     "refused_limit": 6,
     "throttle_limit": 3,
     "start_gap_s": 3,

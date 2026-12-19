@@ -59,20 +59,20 @@ the coordinator.
   allows at most three simultaneous requests across four slots.
 - The defaults allow up to three concurrent requests. Starts are at least three
   seconds apart and identical requests are at least six seconds apart.
-- The defaults allow 48 starts within 600 seconds. Each wait array contains
+- The defaults allow 24 starts within 600 seconds. Each wait array contains
   the initial lower bound, upper bound and cap in seconds. Repeated failure
   waves increase the randomized delay. Identical requests share a cooldown, and
   concurrent failures from attempts already in flight in the same wave do not
-  double-increment backoff.
+  double-increment the backoff delay.
 - A rejected shape disables that route. HTTP 502, 503 and 504 errors delay only
   that route. Authentication errors (including missing or unrefreshable OAuth
   tokens) or uncertain ownership stop new requests.
 - Allocation refusals (HTTP 412) and rate limits (HTTP 429) delay all routes.
-  The coordinator counts each response type separately by failure wave across all
-  routes. Set `policy.refused_limit` (default 6) and `policy.throttle_limit`
-  (default 3) to positive integers. Reaching either limit stops new requests.
-  The report's `stop` field identifies the limit as `refused_limit` or
-  `throttle_limit`.
+  The coordinator counts each qualifying response separately across all routes
+  for the run, while coalescing same-wave backoff delay increases. Set
+  `policy.refused_limit` (default 6) and `policy.throttle_limit` (default 3) to
+  positive integers. Reaching either limit stops new requests. The report's
+  `stop` field identifies the limit as `refused_limit` or `throttle_limit`.
 
 ## Start one coordinator
 
@@ -111,11 +111,14 @@ are seconds from coordinator startup unless marked as durations.
    coordinator has verified the unique assignment outside the initial
    inventory. The caller can use it while `done` is still false.
 3. **Completion.** Keep the coordinator running and monitor it until
-   `done: true`. Late requests can still succeed. After all pending requests
-   finish, the coordinator runs one final inventory check to confirm that no
-   unowned session appeared during the run. Report the final `elapsed_s`,
-   attempt count, confirmed releases and attempt IDs that need review. Do not
-   terminate the coordinator at handoff.
+   `done: true`. Late requests can still succeed. When any attempt may have
+   allocated a session, the coordinator runs one final inventory snapshot after
+   pending requests finish to check whether any unowned session or reappearing
+   released session remains visible (runs with only `fatal` or `rejected`
+   results skip that lookup). Report the final `elapsed_s`, attempt count,
+   confirmed releases, `final_inventory` status (`ok`, `skipped`,
+   `query_failed`, or `unexpected_sessions`), and attempt IDs that need review.
+   Do not terminate the coordinator at handoff.
 
 `pending`, `released` and `review` list attempt IDs starting at 1. Look up
 each ID under `jobs` in `state.json`. For example, `review: [1]` refers to
@@ -148,9 +151,9 @@ python3 scripts/poll.py --summary "$RUN/state.json"
 
 The summary reads a live or completed snapshot. It omits aliases, endpoints,
 private paths and raw CLI output. Use `--replay` only for synthetic traces.
-Compare `inventory_s`, `first_start_s`, the winner times and `finished_s`.
-Each completed attempt shows its outcome, the HTTP status when identifiable,
-and the durations of the CLI request and any per-attempt inventory lookup
-(`request_s` and `lookup_s`). A null value indicates unavailable data.
+Compare `inventory_s`, `first_start_s`, the winner times, `final_inventory`,
+and `finished_s`. Each completed attempt shows its outcome, the HTTP status when
+identifiable, and the durations of the CLI request and any per-attempt inventory
+lookup (`request_s` and `lookup_s`). A null value indicates unavailable data.
 `backoff_skipped` gives the reason a failed request did not schedule another
 wait.

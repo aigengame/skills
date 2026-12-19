@@ -118,7 +118,7 @@ class Coordinator:
         report = dict(inventory_s=self.inventory_s,
                       winner=self.jobs.get(r.winner), starts=r.starts, stop=r.stop_reason,
                       pending=list(r.active), review=r.review, released=self.released,
-                      elapsed_s=self.elapsed(), done=done)
+                      final_inventory=r.final_inventory, elapsed_s=self.elapsed(), done=done)
         state = dict(report, baseline=sorted(r.baseline), jobs=self.jobs, events=r.log)
         tmp = self.directory / "state.tmp"
         tmp.write_text(json.dumps(state, indent=2) + "\n")
@@ -197,19 +197,31 @@ class Coordinator:
             self.save()
 
     async def reconcile_final(self):
-        """Verify once after drain that no unowned server session appeared during the run."""
+        """Check once after drain whether any unowned or reappearing released session remains."""
         r = self.race
-        if r.starts == 0 or r.stop_reason == "inventory_failed":
-            return
-        if all(job.get("result") in ("fatal", "rejected") for job in self.jobs.values()):
+        if (r.starts == 0 or r.stop_reason == "inventory_failed"
+                or all(job.get("result") in ("fatal", "rejected") for job in self.jobs.values())):
+            r.record_final_inventory(self.elapsed(), "skipped")
             return
         final_rows = await sessions(self.directory / "inventory.json")
-        unknown = None if final_rows is None else set(final_rows) - r.baseline - set(r.owned)
-        if unknown is None or unknown:
-            owned_attempts = set(r.owned.values())
-            unowned = [n for n, job in sorted(self.jobs.items())
-                       if n not in owned_attempts and job.get("result") not in ("fatal", "rejected")]
-            r.record_final_inventory(self.elapsed(), ok=False, unowned_attempts=unowned)
+        owned_attempts = set(r.owned.values())
+        unowned = [n for n, job in sorted(self.jobs.items())
+                   if n not in owned_attempts and job.get("result") not in ("fatal", "rejected")]
+        if final_rows is None:
+            r.record_final_inventory(self.elapsed(), "query_failed", unowned)
+            return
+        reappeared = [n for n in self.released if self.jobs[n].get("endpoint") in final_rows]
+        if reappeared:
+            self.released = [n for n in self.released if n not in reappeared]
+        reappeared_eps = {self.jobs[n]["endpoint"] for n in reappeared}
+        expected_live = {ep for ep, n in r.owned.items()
+                         if n not in self.released and n not in reappeared}
+        unknown = set(final_rows) - r.baseline - expected_live - reappeared_eps
+        if reappeared or unknown:
+            flagged = sorted(set(reappeared) | (set(unowned) if unknown else set()))
+            r.record_final_inventory(self.elapsed(), "unexpected_sessions", flagged)
+            return
+        r.record_final_inventory(self.elapsed(), "ok")
 
     async def run(self):
         self.results = asyncio.Queue()

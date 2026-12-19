@@ -105,38 +105,39 @@ class PolicyTests(unittest.TestCase):
             self.assertIsNone(r["winner"])
             self.assertEqual(len(actions(r, "release_intent")), 1)
 
-    def test_same_wave_refusals_coalesce_and_allow_next_wave(self):
-        self.cfg["policy"].update(refused_limit=2, refused_wait_s=[10, 10, 10])
+    def test_same_wave_refusals_coalesce_delay_and_count_per_response(self):
+        self.cfg["policy"].update(refused_wait_s=[10, 10, 10])
         race = Race(self.cfg, seed=0)
-        # All 3 attempts from wave 1 fail with 412; that counts as 1 wave, not 3.
+        # Wave 1: three 412s count as 3 responses (< 6), but only 1 backoff wave.
         r = replay(race, dict(events=[event(7, 1, "refused"), event(7, 2, "refused"),
                                       event(7, 3, "refused")], end_s=25))
         self.assertIsNone(r["stop"])
-        self.assertEqual(race.global_failures["refused"], 1)
+        self.assertEqual(race.global_counts["refused"], 3)
+        self.assertEqual(race.global_waves["refused"], 1)
         self.assertGreaterEqual(r["starts"], 4)
         self.assertEqual([e["attempt"] for e in actions(r, "backoff_skipped")], [2, 3])
 
-    def test_default_response_limits_across_waves(self):
-        for kind, limit in (("refused", 6), ("throttle", 3)):
-            with self.subTest(kind=kind):
-                self.cfg["policy"].update(parallel=1, refused_wait_s=[1, 1, 1],
-                                          throttle_wait_s=[1, 1, 1])
-                replies = [event(3 * n - 2, n, kind) for n in range(1, limit + 1)]
-                r = self.run_trace(*replies, end_s=100)
-                self.assertEqual(r["stop"], kind + "_limit")
-                self.assertEqual(r["starts"], limit)
-                self.assertEqual(len(actions(r, "global_wait")), limit - 1)
+    def test_default_response_limits_stop_at_exact_response_count(self):
+        # Three 429s in wave 1 stop at the 3rd response without starting wave 2.
+        r429 = self.run_trace(event(7, 1, "throttle"), event(7, 2, "throttle"),
+                              event(7, 3, "throttle"), end_s=180)
+        self.assertEqual((r429["stop"], r429["starts"]), ("throttle_limit", 3))
+        self.assertEqual(len(actions(r429, "global_wait")), 1)
+        # Six 412s across two waves stop at the 6th response without starting wave 3.
+        r412 = self.run_trace(event(7, 1, "refused"), event(7, 2, "refused"),
+                              event(7, 3, "refused"), event(80, 4, "refused"),
+                              event(80, 5, "refused"), event(80, 6, "refused"), end_s=250)
+        self.assertEqual((r412["stop"], r412["starts"]), ("refused_limit", 6))
+        self.assertEqual(len(actions(r412, "global_wait")), 2)
 
-    def test_mixed_responses_count_separately_across_waves(self):
-        self.cfg["policy"].update(parallel=2, start_gap_s=1, refused_limit=2, throttle_limit=2,
+    def test_mixed_responses_count_separately_across_retries(self):
+        self.cfg["policy"].update(parallel=3, start_gap_s=2, refused_limit=3, throttle_limit=2,
                                   refused_wait_s=[1, 1, 1], throttle_wait_s=[1, 1, 1])
         for last in ("refused", "throttle"):
             with self.subTest(last=last):
-                # Wave 1: attempt 1 -> refused (1), attempt 2 -> throttle (1).
-                # Wave 2: attempt 3 starts at t=3 -> last (2) trips its limit.
-                r = self.run_trace(event(2, 1, "refused"), event(2, 2, "throttle"),
-                                   event(4, 3, last))
-                self.assertEqual([a["t"] for a in actions(r, "start")], [0, 1, 3])
+                r = self.run_trace(event(6, 1, "refused"), event(6, 2, "throttle"),
+                                   event(6, 3, "refused"), event(8, 4, last))
+                self.assertEqual([a["t"] for a in actions(r, "start")], [0, 2, 4, 7])
                 self.assertEqual(r["stop"], last + "_limit")
 
     def test_drain_accounts_for_late_errors_without_retrying(self):
@@ -176,10 +177,9 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(starts[1]["t"], 3)
         self.assertGreaterEqual([a for a in starts if a["route"] == "l4"][1]["t"], delay)
 
-    def test_uncertain_and_explicit_unreconciled_transient_block_new_attempts(self):
-        for attrs in (dict(result="uncertain"), dict(result="transient", reconciled=False)):
-            r = self.run_trace(event(1, 1, **attrs), end_s=500)
-            self.assertEqual((r["starts"], r["review"]), (1, [1]))
+    def test_uncertain_blocks_new_attempts(self):
+        r = self.run_trace(event(1, 1, "uncertain"), end_s=500)
+        self.assertEqual((r["starts"], r["review"]), (1, [1]))
 
     def test_shape_rejected_not_whole_family(self):
         self.cfg["policy"]["order"] = ["a100-hm", "a100-std"]

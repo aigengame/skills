@@ -28,6 +28,12 @@ if verb == "sessions":
     if mode == "bad-inventory":
         print("unexpected format")
         sys.exit(0)
+    is_final_inventory = config.name == "inventory.json" and (root / "inv-seen").exists()
+    if config.name == "inventory.json":
+        (root / "inv-seen").touch()
+    if is_final_inventory and mode == "final-query-fail":
+        print("Temporary backend error", file=sys.stderr)
+        sys.exit(1)
     print("[colab] Notice: test")
     if config.exists():
         if mode == "cancel-during-lookup":
@@ -36,6 +42,10 @@ if verb == "sessions":
     else:
         name, endpoint = "?", ""
     active = ["old", *(p.name[3:] for p in root.glob("vm-*"))]
+    if is_final_inventory and mode == "race-reappear" and "ep1" not in active:
+        active.append("ep1")
+    if is_final_inventory and mode == "final-foreign-session":
+        active.append("foreign")
     for ep in active:
         label = name if endpoint == ep else "?"
         print(f"[{label}] {ep} | Hardware: A100 | Shape: Standard | Variant: GPU")
@@ -82,7 +92,7 @@ elif verb == "new":
         while not (root / "cancel").exists() and time.monotonic() < end:
             time.sleep(0.03)
         assert (root / "cancel").exists()
-    if mode in ("race", "leak") and n == 1:
+    if mode in ("race", "race-reappear", "leak") and n == 1:
         end = time.monotonic() + 8
         while not (root / "vm-ep2").exists() and time.monotonic() < end:
             time.sleep(0.05)
@@ -267,7 +277,39 @@ class CliTests(unittest.TestCase):
         report = self.invoke("auth-eof", 1)
         self.assertEqual(report["stop"], "fatal")
         self.assertEqual(report["review"], [])
+        self.assertEqual(report["final_inventory"], "skipped")
         self.assertIsNone(report["winner"])
+
+    def test_reappearing_released_endpoint_flagged_at_final_check(self):
+        report = self.invoke("race-reappear", 2)
+        self.assertEqual(report["winner"]["endpoint"], "ep2")
+        self.assertEqual(report["released"], [])
+        self.assertEqual(report["review"], [1])
+        self.assertEqual(report["final_inventory"], "unexpected_sessions")
+        # Never stop a reappearing endpoint a second time based on historical ownership.
+        self.assertEqual(self.calls("stop"), [["stop", "-s", "ep1"]])
+        summary = self.summary()
+        self.assertEqual(summary["final_inventory"], "unexpected_sessions")
+        self.assertEqual(summary["review"], [1])
+        self.assertEqual(summary["released"], [])
+        self.assertNotIn("ep1", json.dumps(summary))
+
+    def test_final_inventory_exceptions_reported_in_report_and_summary(self):
+        for mode, expected in (("final-query-fail", "query_failed"),
+                               ("final-foreign-session", "unexpected_sessions")):
+            with self.subTest(mode=mode):
+                self.directory = self.root / mode
+                self.cfg["policy"]["order"] = ["l4"]
+                report = self.invoke(mode, 2)
+                self.assertEqual(report["winner"]["endpoint"], "ep1")
+                self.assertEqual(report["stop"], "winner")
+                self.assertEqual(report["review"], [])
+                self.assertEqual(report["final_inventory"], expected)
+                self.assertEqual(self.calls("stop"), [])
+                summary = self.summary()
+                self.assertEqual(summary["final_inventory"], expected)
+                self.assertEqual(summary["review"], [])
+                self.assertNotIn("foreign", json.dumps(summary))
 
     def test_concurrent_win_with_sibling_refused_or_transient_exits_cleanly(self):
         for mode in ("race-with-refused", "race-with-transient"):
@@ -297,9 +339,11 @@ class CliTests(unittest.TestCase):
         report = self.invoke("race")
         self.assertEqual(report["winner"]["endpoint"], "ep2")
         self.assertEqual((report["starts"], report["released"]), (2, [1]))
+        self.assertEqual(report["final_inventory"], "ok")
         self.assertEqual(self.calls("stop"), [["stop", "-s", "ep1"]])
         self.assertTrue((self.directory / "vm-ep2").exists())
         summary = self.summary()
+        self.assertEqual(summary["final_inventory"], "ok")
         self.assertNotIn("ep2", json.dumps(summary))
         self.assertNotIn(str(self.directory), json.dumps(summary))
         self.assertLessEqual(summary["winner"]["received_s"], summary["winner"]["verified_s"])
