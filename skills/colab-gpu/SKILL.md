@@ -205,16 +205,19 @@ individual values with `--ttl-min`, `--grace-min`, `--interval-s`,
   occurred after hold start (or after the latest `renew`) — either a nonempty
   `running` command or a `last_execution` change — `hold.py` keeps the session
   intact and exits with `expired_active` instead of stopping active rework.
-  `expired_active` ends the controller, leaves the VM allocated (and still
-  incurring charges), gives no assurance that planned work has finished, and
-  does not by itself authorize a follow-up `colab stop`. Otherwise `hold.py`
-  stops the session and confirms removal (`expired_released`). Set
-  `--on-expire stop_probe` to stop without releasing the session after `grace_s`.
+  `expired_active` means that the controller observed caller activity and exited
+  without releasing the session. The session can remain allocated and continue
+  to incur charges. This result does not confirm that planned work has finished
+  or authorize a manual release. Otherwise `hold.py` stops the session and
+  confirms removal (`expired_released`). Set `--on-expire stop_probe` to stop
+  without releasing the session after `grace_s`.
 - **Release responsibility on reuse and post-rework:** When multiple tasks or
   agents reuse the same Colab GPU, agree explicitly who owns release before
-  handing the session over. Before issuing any manual `colab stop` (especially
-  after `expired_active`), confirm that the task using the GPU has finished or
-  handed it back. After rework on a live lease, run `hold.py renew` if more
+  handing the session over. Before you release a shared session with
+  `colab stop` or `hold.py stop --release` (especially after `expired_active`),
+  confirm that the task using the GPU has finished or handed the session back to
+  the designated caller; an explicit `--release` request bypasses the automatic
+  activity guard. After rework on a live lease, run `hold.py renew` if more
   validation time is needed (renewal resets the activity baseline for the new
   window). If the controller has already exited, either start a fresh bounded
   hold or release the session once all use is confirmed complete.
