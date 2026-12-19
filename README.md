@@ -130,7 +130,8 @@ each area guides the next decision.](https://media.githubusercontent.com/media/a
 #### [`colab-gpu`](skills/colab-gpu/SKILL.md)
 
 - **What:** Requests one Google Colab GPU session with a shared time and attempt
-  budget. It keeps the first successful allocation and checks for duplicates.
+  budget, keeps the first verified allocation, accounts for duplicates, and
+  optionally holds the session during a bounded validation window.
 - **Why:** Availability varies by GPU. A late reply can leave another paid
   session running after the first request succeeds.
 - **When:** Use it when any of several configured Colab GPU runtimes (by default

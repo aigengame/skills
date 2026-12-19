@@ -1,6 +1,6 @@
 ---
 name: colab-gpu
-description: Acquire the first available Google Colab GPU session using bounded parallel CLI requests, stopping new attempts on success and accounting for duplicate allocations. Use when a task accepts any of several Colab GPU types (defaulting to L4, A100, or G4) and needs one verified session quickly without leaving extra paid runtimes running.
+description: Acquire the first available Google Colab GPU session using bounded parallel CLI requests, stop new attempts on success, account for duplicate allocations, and optionally hold the session during a bounded post-task validation window. Use when a task accepts any of several Colab GPU types (defaulting to L4, A100, or G4) and needs one verified session quickly without leaving extra paid runtimes running or losing the GPU during brief rework checks.
 ---
 
 # Acquire one Colab GPU
@@ -157,3 +157,74 @@ identifiable, and the durations of the CLI request and any per-attempt inventory
 lookup (`request_s` and `lookup_s`). A null value indicates unavailable data.
 `backoff_skipped` gives the reason a failed request did not schedule another
 wait.
+
+## Hold a session during validation (optional)
+
+Google Colab can reclaim an idle CLI GPU session within roughly 20 minutes after
+code execution stops. When you need 15–30 minutes to validate outputs locally
+and possibly rerun work on the same VM, start a bounded two-stage lease with
+[hold.py](scripts/hold.py) after the task completes.
+
+```sh
+HOLD="$HOME/.colab-gpu-hold-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+python3 scripts/hold.py start --run-dir "$HOLD" \
+  --session-config "$CONFIG" --session "$SESSION"
+```
+
+Use a fresh private `--run-dir` outside the project. Pass `--config PATH` to
+customize the `hold` section of [config.json](config.json), or override
+individual values with `--ttl-min`, `--grace-min`, `--interval-s`,
+`--jitter-s`, `--probe-timeout-s`, `--mode`, or `--on-expire`.
+
+- **Two-stage lease defaults:** `ttl_s` is 1500 seconds (25 minutes) of active
+  probing followed by `grace_s` of 300 seconds (5 minutes) without probes, for a
+  30-minute default cap. Both `on_expire` policies honor `grace_s`, and in-flight
+  probe timeouts are bounded by the remaining active window so probing does not
+  consume the grace period. Reaching `ttl_s` prints a `grace` status update so
+  the caller can renew or start rework before expiry.
+- **Probe modes and isolation:** `mode: "exec"` (default) runs a lightweight
+  `colab exec` every `240 ± 30` seconds with a 40-second timeout to reset idle
+  reclamation. `colab exec` resets the remote kernel working directory to
+  `/content`. `mode: "status"` checks control-plane liveness only and does not
+  prevent idle reclamation. `hold.py` reads `--session-config` without modifying
+  it and runs probes against an isolated `0o600` copy inside `--run-dir`.
+- **Busy-aware probing and failure handling:** With `skip_if_busy: true`
+  (default), `hold.py` skips a probe when `--session-config` shows an active
+  `running` command or a recent `last_execution`. Explicit authentication
+  failures (`HTTP 401`, `HTTP 403`, or OAuth prompts/EOF) stop immediately
+  (`auth_failed`). Other probe failures query `colab sessions`: if the valid
+  inventory shows the endpoint is gone, `hold.py` stops immediately
+  (`session_lost`); if the endpoint remains live (or the inventory check fails),
+  the probe error counts as transient up to `max_consecutive_failures`
+  (default 4).
+- **Guarded expiry and manual control:** With `on_expire: "release"` (default),
+  expiry verifies exact `(session, endpoint)` ownership against
+  `colab sessions`, then rechecks `--session-config` binding, caller activity,
+  and pending control requests immediately before stopping. If caller activity
+  occurred after hold start (or after the latest `renew`), `hold.py` keeps the
+  session intact (`expired_active`) instead of stopping active rework. Otherwise
+  it stops the session and confirms removal (`expired_released`). Set
+  `--on-expire stop_probe` to stop without releasing the session after `grace_s`.
+
+Manage or inspect an active lease from another terminal or agent step:
+
+```sh
+python3 scripts/hold.py status --run-dir "$HOLD"
+python3 scripts/hold.py renew --run-dir "$HOLD" --add-min 15
+python3 scripts/hold.py stop --run-dir "$HOLD"            # Stop probing; keep GPU for rework
+python3 scripts/hold.py stop --run-dir "$HOLD" --release  # Stop probing and release GPU
+```
+
+`renew` and `stop` wait for the running `hold.py start` controller to apply the
+request, print the controller's redacted acknowledgement JSON, and exit with the
+applied outcome code (rejecting completed leases or a second concurrent request
+with exit 2). The `hold.py start` process prints the final `done: true` report
+and writes `hold-state.json`. `hold-state.json`, `hold.py status`, control
+acknowledgements, and error messages omit session aliases, endpoints, tokens,
+private paths, and raw CLI output. Exit 0 means a clean stop, renewal, or
+release (`user_stop`, `user_released`, `expired_stop_probe`, `expired_released`,
+or `expired_active`). Exit 1 means startup or liveness failed
+(`session_not_found`, `inventory_failed`, `session_lost`, `auth_failed`, or
+`probe_failures`). Exit 2 means invalid configuration, rejected control request,
+or an unverified release (`release_unverified`); inspect the session manually
+before retrying.

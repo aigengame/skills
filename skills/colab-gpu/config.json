@@ -22,5 +22,16 @@
     "route_wait_s": [10, 20, 120],
     "refused_wait_s": [30, 60, 120],
     "throttle_wait_s": [60, 120, 240]
+  },
+  "hold": {
+    "mode": "exec",
+    "ttl_s": 1500,
+    "grace_s": 300,
+    "interval_s": 240,
+    "jitter_s": 30,
+    "probe_timeout_s": 40,
+    "max_consecutive_failures": 4,
+    "on_expire": "release",
+    "skip_if_busy": true
   }
 }
