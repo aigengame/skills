@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.1](https://github.com/aigengame/skills/compare/v2.0.0...v2.0.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **colab-gpu:** clarify release responsibility for reused GPU sessions ([#39](https://github.com/aigengame/skills/issues/39)) ([d73cc74](https://github.com/aigengame/skills/commit/d73cc747af05883966f0d96f9068392bdf970246))
+
 ## [2.0.0](https://github.com/aigengame/skills/compare/v1.0.0...v2.0.0) (2026-12-19)
 
 
