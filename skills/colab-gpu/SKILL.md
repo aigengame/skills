@@ -161,9 +161,10 @@ wait.
 ## Hold a session during validation (optional)
 
 Google Colab can reclaim an idle CLI GPU session within roughly 20 minutes after
-code execution stops. When you need 15–30 minutes to validate outputs locally
-and possibly rerun work on the same VM, start a bounded two-stage lease with
-[hold.py](scripts/hold.py) after the task completes.
+code execution stops. Follow `acquire -> work -> hold`: when you need 15–30
+minutes to validate outputs locally and possibly rerun work on the same VM,
+start a bounded two-stage lease with [hold.py](scripts/hold.py) **after** the
+task completes rather than before running work.
 
 ```sh
 HOLD="$HOME/.colab-gpu-hold-$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
@@ -201,10 +202,22 @@ individual values with `--ttl-min`, `--grace-min`, `--interval-s`,
   expiry verifies exact `(session, endpoint)` ownership against
   `colab sessions`, then rechecks `--session-config` binding, caller activity,
   and pending control requests immediately before stopping. If caller activity
-  occurred after hold start (or after the latest `renew`), `hold.py` keeps the
-  session intact (`expired_active`) instead of stopping active rework. Otherwise
-  it stops the session and confirms removal (`expired_released`). Set
+  occurred after hold start (or after the latest `renew`) — either a nonempty
+  `running` command or a `last_execution` change — `hold.py` keeps the session
+  intact and exits with `expired_active` instead of stopping active rework.
+  `expired_active` ends the controller, leaves the VM allocated (and still
+  incurring charges), gives no assurance that planned work has finished, and
+  does not by itself authorize a follow-up `colab stop`. Otherwise `hold.py`
+  stops the session and confirms removal (`expired_released`). Set
   `--on-expire stop_probe` to stop without releasing the session after `grace_s`.
+- **Release responsibility on reuse and post-rework:** When multiple tasks or
+  agents reuse the same Colab GPU, agree explicitly who owns release before
+  handing the session over. Before issuing any manual `colab stop` (especially
+  after `expired_active`), confirm that the task using the GPU has finished or
+  handed it back. After rework on a live lease, run `hold.py renew` if more
+  validation time is needed (renewal resets the activity baseline for the new
+  window). If the controller has already exited, either start a fresh bounded
+  hold or release the session once all use is confirmed complete.
 
 Manage or inspect an active lease from another terminal or agent step:
 
