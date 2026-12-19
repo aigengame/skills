@@ -1,0 +1,8 @@
+{
+  "baseline": ["existing"],
+  "events": [
+    {"t": 8, "attempt": 2, "result": "ready", "owned": true, "endpoint": "fake-A", "vram_mib": 40960},
+    {"t": 8, "attempt": 1, "result": "ready", "owned": true, "endpoint": "fake-B", "vram_mib": 23034},
+    {"t": 11, "attempt": 3, "result": "ready", "owned": true, "endpoint": "fake-C", "vram_mib": 96000}
+  ]
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Colab GPU"
+  short_description: "Acquire the first available Colab GPU session"
+  default_prompt: "Use $colab-gpu to acquire the first available Google Colab GPU matching my task requirements and return its session name and CLI configuration path."
