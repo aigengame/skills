@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.0.0](https://github.com/aigengame/skills/compare/v1.0.0...v2.0.0) (2026-12-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* **colab-gpu:** Start the coordinator with start --run-dir and list route names in policy.order. Remove worker IDs from routes. The worker command, --local flag and mode fields are gone. Run reports identify each slot by its zero-based position.
+
+### Features
+
+* **colab-gpu:** acquire one Colab GPU with bounded parallel requests ([#34](https://github.com/aigengame/skills/issues/34)) ([8fc0c13](https://github.com/aigengame/skills/commit/8fc0c134b3a15c8fb9400328beb140020fe759bb))
+* **colab-gpu:** add bounded two-stage keep-alive hold lease ([#37](https://github.com/aigengame/skills/issues/37)) ([4e5f3f4](https://github.com/aigengame/skills/commit/4e5f3f4c2757b9eaaf2efb08a30af81b7dfb7ff3))
+
 ## [1.0.0](https://github.com/aigengame/skills/compare/v0.2.0...v1.0.0) (2026-12-18)
 
 
