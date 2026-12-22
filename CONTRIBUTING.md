@@ -65,7 +65,7 @@ Classify a commit by its effect on the published catalog, not by the source file
 
 Use `test:`, `ci:`, `docs:`, or `chore(release):` for repository tests, automation, documentation, or release maintenance that does not change installed skill content. When one commit changes a skill and its tests, select the type from the skill's catalog effect.
 
-Release Please ignores a commit when all of its files are under `.github/`, `docs/`, `scripts/`, or `tests/`. A commit that also changes `skills/` remains eligible for a release. Root-level repository files still depend on the commit type to express release intent.
+Release Please ignores a commit when all of its files are under `.github/`, `docs/`, `scripts/`, or `tests/`. A commit that also changes `skills/` remains eligible for a release. Root-level repository files still depend on the commit type to express release intent. Use `fix:` or a `Release-As:` footer on a root-level file change when a release metadata update requires a new catalog release.
 
 ## Maintainer release process
 
