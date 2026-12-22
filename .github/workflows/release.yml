@@ -318,28 +318,19 @@ jobs:
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --json body --template '{{.body}}' > "$notes_file"
           normalized="$(tr -d '\r' < "$notes_file")"
-          has_marker=false
-          has_portal=false
           if grep -Fx -- "$marker" <<< "$normalized" > /dev/null; then
-            has_marker=true
-          fi
-          if grep -Fx -- "$portal_line" <<< "$normalized" > /dev/null; then
-            has_portal=true
-          fi
-          if [ "$has_marker" = "true" ] && [ "$has_portal" = "true" ]; then
-            echo "Release validation metadata and portal link are already present."
+            echo "Release validation metadata is already present."
             exit 0
           fi
-          if [ "$has_marker" = "true" ]; then
-            printf '%s\n%s\n' "$normalized" "$portal_line" > "$notes_file"
+          validation_block="$(printf '%s\n## Catalog validation\n\n- Catalog tag: `%s`\n- Catalog revision: `%s`\n- Skills CLI: `skills@%s`\n- Verified install: `npx skills@%s add %s#%s`' \
+            "$marker" "$RELEASE_TAG" "$RELEASE_SHA" "$SKILLS_CLI_VERSION" \
+            "$SKILLS_CLI_VERSION" "$GITHUB_REPOSITORY" "$RELEASE_TAG")"
+          if ! grep -Fx -- "$portal_line" <<< "$normalized" > /dev/null; then
+            validation_block="$(printf '%s\n%s' "$validation_block" "$portal_line")"
+          fi
+          if [[ -n "${normalized//[[:space:]]/}" ]]; then
+            printf '%s\n\n%s\n' "$normalized" "$validation_block" > "$notes_file"
           else
-            validation_block="$(printf '%s\n## Catalog validation\n\n- Catalog tag: `%s`\n- Catalog revision: `%s`\n- Skills CLI: `skills@%s`\n- Verified install: `npx skills@%s add %s#%s`\n%s' \
-              "$marker" "$RELEASE_TAG" "$RELEASE_SHA" "$SKILLS_CLI_VERSION" \
-              "$SKILLS_CLI_VERSION" "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$portal_line")"
-            if [[ -n "${normalized//[[:space:]]/}" ]]; then
-              printf '%s\n\n%s\n' "$normalized" "$validation_block" > "$notes_file"
-            else
-              printf '%s\n' "$validation_block" > "$notes_file"
-            fi
+            printf '%s\n' "$validation_block" > "$notes_file"
           fi
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes_file"

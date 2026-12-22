@@ -1,4 +1,4 @@
-"""Focused tests for portal links in READMEs and GitHub Release metadata."""
+"""Focused tests for Catalog website links in READMEs and GitHub Release metadata."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from typing import Any
 import unittest
 
 import yaml
@@ -18,6 +19,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 README_EN = REPOSITORY_ROOT / "README.md"
 README_ZH = REPOSITORY_ROOT / "docs" / "README.zh-CN.md"
 RELEASE_WORKFLOW = REPOSITORY_ROOT / ".github" / "workflows" / "release.yml"
+METADATA_STEP_NAME = "Record release validation metadata"
 SKILLS_PORTAL_URL_RE = re.compile(
     r'https?://aigengame\.xyz(?:/[A-Za-z-]+)?/skills[^\s)"\'>]*'
 )
@@ -61,6 +63,19 @@ esac
 """
 
 
+def _load_tagged_release_job() -> dict[str, Any]:
+    workflow = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
+    return workflow["jobs"]["tagged-release"]
+
+
+def _metadata_steps(tagged_job: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        step
+        for step in tagged_job["steps"]
+        if step.get("name") == METADATA_STEP_NAME
+    ]
+
+
 def _posix_bash() -> str | None:
     candidates: list[str] = []
     if sys.platform == "win32":
@@ -89,20 +104,22 @@ def _posix_bash() -> str | None:
     return None
 
 
-class PortalLinksTests(unittest.TestCase):
+class ReadmePortalLinkTests(unittest.TestCase):
     def test_english_and_chinese_readmes_link_to_localized_skills_pages(self) -> None:
         cases = (
             (
                 README_EN,
                 "https://aigengame.xyz/skills/",
-                "**Read this in:** [简体中文](docs/README.zh-CN.md) · "
-                "**[Interactive Skill Mind Map & Catalog](https://aigengame.xyz/skills/)**",
+                "**Read this in:** [简体中文](docs/README.zh-CN.md) | "
+                "**Catalog website:** "
+                "[Interactive Skill Mind Map & Catalog](https://aigengame.xyz/skills/)",
             ),
             (
                 README_ZH,
                 "https://aigengame.xyz/zh/skills/",
-                "**其他语言：** [English](../README.md) · **简体中文** · "
-                "**[交互式技能导图与目录](https://aigengame.xyz/zh/skills/)**",
+                "**其他语言：** [English](../README.md) · **简体中文** | "
+                "**目录网站：** "
+                "[交互式 Skill 导图与目录](https://aigengame.xyz/zh/skills/)",
             ),
         )
         for path, expected_url, expected_header_line in cases:
@@ -116,9 +133,10 @@ class PortalLinksTests(unittest.TestCase):
                     {url.split("#", 1)[0] for url in skills_urls},
                 )
 
+
+class ReleaseMetadataPortalLinkTests(unittest.TestCase):
     def test_release_workflow_declares_tagged_release_metadata_step(self) -> None:
-        workflow = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
-        tagged_job = workflow["jobs"]["tagged-release"]
+        tagged_job = _load_tagged_release_job()
 
         self.assertEqual(["candidate", "release"], tagged_job["needs"])
         self.assertEqual(
@@ -127,24 +145,14 @@ class PortalLinksTests(unittest.TestCase):
         )
         self.assertEqual({"contents": "write"}, tagged_job["permissions"])
 
-        metadata_steps = [
-            step
-            for step in tagged_job["steps"]
-            if step.get("name") == "Record release validation metadata"
-        ]
-        self.assertEqual(1, len(metadata_steps))
-        self.assertIn("https://aigengame.xyz/skills/", metadata_steps[0]["run"])
+        steps = _metadata_steps(tagged_job)
+        self.assertEqual(1, len(steps))
+        self.assertIn("https://aigengame.xyz/skills/", steps[0]["run"])
 
     def test_record_release_validation_metadata_appends_portal_link_idempotently(
         self,
     ) -> None:
-        workflow = yaml.safe_load(RELEASE_WORKFLOW.read_text(encoding="utf-8"))
-        tagged_job = workflow["jobs"]["tagged-release"]
-        script = next(
-            step["run"]
-            for step in tagged_job["steps"]
-            if step.get("name") == "Record release validation metadata"
-        )
+        script: str = _metadata_steps(_load_tagged_release_job())[0]["run"]
 
         bash = _posix_bash()
         if bash is None:
@@ -189,17 +197,21 @@ class PortalLinksTests(unittest.TestCase):
                 )
                 return calls_log.read_text(encoding="utf-8").splitlines()
 
-            expected_block = (
+            expected_base_block = (
                 "<!-- aigengame-skills-catalog-validation -->\n"
                 "## Catalog validation\n\n"
                 "- Catalog tag: `v2.1.0`\n"
                 "- Catalog revision: `0123456789abcdef0123456789abcdef01234567`\n"
                 "- Skills CLI: `skills@1.5.23`\n"
-                "- Verified install: `npx skills@1.5.23 add aigengame/skills#v2.1.0`\n"
-                f"{EXPECTED_PORTAL_BULLET}"
+                "- Verified install: `npx skills@1.5.23 add aigengame/skills#v2.1.0`"
+            )
+            expected_full_block = f"{expected_base_block}\n{EXPECTED_PORTAL_BULLET}"
+            expected_view_call = (
+                "release view v2.1.0 --repo aigengame/skills "
+                "--json body --template {{.body}}"
             )
 
-            # 1. Fresh changelog body appends validation block + portal link once.
+            # 1. Fresh changelog body appends validation block and Catalog website bullet once.
             core_notes = (
                 "## [2.1.0](https://github.com/aigengame/skills/compare/v2.0.1...v2.1.0)\n\n"
                 "### Features\n\n"
@@ -207,9 +219,10 @@ class PortalLinksTests(unittest.TestCase):
             )
             body_file.write_bytes((core_notes + "\n\n").encode("utf-8"))
             first_calls = run_step()
-            expected_stamped = f"{core_notes}\n\n{expected_block}\n"
+            expected_stamped = f"{core_notes}\n\n{expected_full_block}\n"
             self.assertEqual(expected_stamped, body_file.read_text(encoding="utf-8"))
             self.assertEqual(2, len(first_calls))
+            self.assertEqual(expected_view_call, first_calls[0])
             self.assertTrue(
                 first_calls[1].startswith(
                     "release edit v2.1.0 --repo aigengame/skills --notes-file "
@@ -221,21 +234,26 @@ class PortalLinksTests(unittest.TestCase):
             body_file.write_bytes(crlf_bytes)
             second_calls = run_step()
             self.assertEqual(crlf_bytes, body_file.read_bytes())
-            self.assertEqual(1, len(second_calls))
+            self.assertEqual([expected_view_call], second_calls)
 
-            # 3. Legacy block with validation marker but missing portal bullet appends only the portal bullet.
-            legacy_block = "\n".join(expected_block.splitlines()[:-1])
-            legacy_body = f"{core_notes}\n\n{legacy_block}\n"
-            body_file.write_bytes(legacy_body.encode("utf-8"))
+            # 3. Pre-existing standalone Catalog website bullet without marker is not duplicated.
+            prelinked_body = f"{core_notes}\n\n{EXPECTED_PORTAL_BULLET}\n"
+            body_file.write_bytes(prelinked_body.encode("utf-8"))
             third_calls = run_step()
-            self.assertEqual(expected_stamped, body_file.read_text(encoding="utf-8"))
+            self.assertEqual(
+                f"{core_notes}\n\n{EXPECTED_PORTAL_BULLET}\n\n{expected_base_block}\n",
+                body_file.read_text(encoding="utf-8"),
+            )
             self.assertEqual(2, len(third_calls))
-            self.assertEqual(1, len(run_step()))
+            self.assertEqual([expected_view_call], run_step())
 
             # 4. Empty or whitespace-only release body writes block without leading blank lines.
             body_file.write_bytes(b"  \n")
             empty_calls = run_step()
-            self.assertEqual(f"{expected_block}\n", body_file.read_text(encoding="utf-8"))
+            self.assertEqual(
+                f"{expected_full_block}\n",
+                body_file.read_text(encoding="utf-8"),
+            )
             self.assertEqual(2, len(empty_calls))
 
 

@@ -1,8 +1,8 @@
-<!-- skills-readme-i18n: source=README.md sha256=fceb45190b00978c1176a4a81b5a61d2437cc0c6d4cf3395fb1b4f296e4ba68a -->
+<!-- skills-readme-i18n: source=README.md sha256=c9792e2dce8aeaced8da545712f16746f86d5827efc35fcece22eb7fde374472 -->
 
 # AIGen Game Agent Skills：在复杂多变的环境中，以证据驱动软件交付
 
-**其他语言：** [English](../README.md) · **简体中文** · **[交互式技能导图与目录](https://aigengame.xyz/zh/skills/)**
+**其他语言：** [English](../README.md) · **简体中文** | **目录网站：** [交互式 Skill 导图与目录](https://aigengame.xyz/zh/skills/)
 
 [![CI](https://img.shields.io/github/actions/workflow/status/aigengame/skills/validate.yml?branch=main&label=CI&logo=github)](https://github.com/aigengame/skills/actions/workflows/validate.yml)
 [![Latest release](https://img.shields.io/github/v/release/aigengame/skills)](https://github.com/aigengame/skills/releases)

@@ -1,6 +1,6 @@
 # AIGen Game Agent Skills: Evidence-driven software delivery in complex, changing environments
 
-**Read this in:** [简体中文](docs/README.zh-CN.md) · **[Interactive Skill Mind Map & Catalog](https://aigengame.xyz/skills/)**
+**Read this in:** [简体中文](docs/README.zh-CN.md) | **Catalog website:** [Interactive Skill Mind Map & Catalog](https://aigengame.xyz/skills/)
 
 [![CI](https://img.shields.io/github/actions/workflow/status/aigengame/skills/validate.yml?branch=main&label=CI&logo=github)](https://github.com/aigengame/skills/actions/workflows/validate.yml)
 [![Latest release](https://img.shields.io/github/v/release/aigengame/skills)](https://github.com/aigengame/skills/releases)
