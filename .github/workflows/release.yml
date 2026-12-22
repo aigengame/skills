@@ -309,14 +309,37 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           marker="<!-- aigengame-skills-catalog-validation -->"
-          release_body="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)"
-          if [[ "$release_body" == *"$marker"* ]]; then
-            echo "Release validation metadata is already present."
+          portal_url="https://aigengame.xyz/skills/"
+          portal_line="- Catalog website: [Interactive Skill Mind Map & Catalog](${portal_url})"
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json body --template '{{.body}}' > "$notes_file"
+          normalized="$(tr -d '\r' < "$notes_file")"
+          has_marker=false
+          has_portal=false
+          if grep -Fx -- "$marker" <<< "$normalized" > /dev/null; then
+            has_marker=true
+          fi
+          if grep -Fx -- "$portal_line" <<< "$normalized" > /dev/null; then
+            has_portal=true
+          fi
+          if [ "$has_marker" = "true" ] && [ "$has_portal" = "true" ]; then
+            echo "Release validation metadata and portal link are already present."
             exit 0
           fi
-          validation_notes="$(printf '\n\n%s\n## Catalog validation\n\n- Catalog tag: `%s`\n- Catalog revision: `%s`\n- Skills CLI: `skills@%s`\n- Verified install: `npx skills@%s add %s#%s`\n' \
-            "$marker" "$RELEASE_TAG" "$RELEASE_SHA" "$SKILLS_CLI_VERSION" \
-            "$SKILLS_CLI_VERSION" "$GITHUB_REPOSITORY" "$RELEASE_TAG")"
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --notes "${release_body}${validation_notes}"
+          if [ "$has_marker" = "true" ]; then
+            printf '%s\n%s\n' "$normalized" "$portal_line" > "$notes_file"
+          else
+            validation_block="$(printf '%s\n## Catalog validation\n\n- Catalog tag: `%s`\n- Catalog revision: `%s`\n- Skills CLI: `skills@%s`\n- Verified install: `npx skills@%s add %s#%s`\n%s' \
+              "$marker" "$RELEASE_TAG" "$RELEASE_SHA" "$SKILLS_CLI_VERSION" \
+              "$SKILLS_CLI_VERSION" "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$portal_line")"
+            if [[ -n "${normalized//[[:space:]]/}" ]]; then
+              printf '%s\n\n%s\n' "$normalized" "$validation_block" > "$notes_file"
+            else
+              printf '%s\n' "$validation_block" > "$notes_file"
+            fi
+          fi
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes_file"
