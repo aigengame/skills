@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import sys
 import time
@@ -13,14 +14,54 @@ import uuid
 
 from poll import DEFAULT, load_race
 
+INVENTORY_ROW_RE = re.compile(
+    r"\[([^]]+)\] ([^\s|]+) \| Hardware: .+ \| Shape: .+ \| Variant: (\S+)"
+)
+
+
+class _Inventory(dict):
+    """Mapping of endpoint -> label with redacted accelerator count metadata."""
+
+    def __init__(self, *args, gpu_count=0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.gpu_count = gpu_count
+
+
+def resolve_cli():
+    """Return the configured Colab CLI executable (COLAB_CLI env var, default 'colab')."""
+    raw = os.environ.get("COLAB_CLI")
+    if raw is None:
+        return "colab"
+    cmd = raw.strip()
+    if not cmd:
+        raise ValueError("COLAB_CLI cannot be empty")
+    return cmd
+
+
+def require_cli(parser):
+    """Validate COLAB_CLI and confirm the executable is resolvable before touching state."""
+    try:
+        cmd = resolve_cli()
+    except ValueError as exc:
+        parser.error(f"Invalid COLAB_CLI: {exc}.")
+    if shutil.which(cmd) is None:
+        if "COLAB_CLI" in os.environ:
+            parser.error("Colab CLI executable configured by COLAB_CLI was not found or is not executable.")
+        parser.error("Colab CLI 'colab' was not found on PATH. Add it to PATH or set COLAB_CLI.")
+    return cmd
+
 
 async def cli(path, *args, timeout=30):
     """Keep raw output and authorization details out of the run record."""
+    try:
+        cmd = resolve_cli()
+    except ValueError:
+        return None, "", ""
     env = dict(os.environ, COLAB_CLI_ASSIGN_RETRIES="0", COLAB_CLI_REQUEST_TIMEOUT="120",
                NO_COLOR="1", COLUMNS="240")
     try:
         proc = await asyncio.create_subprocess_exec(
-            "colab", "--config", str(path), *args,
+            cmd, "--config", str(path), *args,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=env, start_new_session=True,
         )
@@ -48,14 +89,17 @@ def inventory(code, text):
                "[colab] To silence this check,")
     lines = [s for s in text.splitlines() if s.strip() and not s.startswith(notices)]
     if lines == ["[colab] No active sessions found on server."]:
-        return {}
+        return _Inventory(gpu_count=0)
     rows = {}
+    gpu_count = 0
     for line in lines:
-        m = re.fullmatch(r"\[([^]]+)\] ([^\s|]+) \| Hardware: .+ \| Shape: .+ \| Variant: .+", line)
+        m = INVENTORY_ROW_RE.fullmatch(line)
         if not m or m[2] in rows:
             return None
         rows[m[2]] = m[1]
-    return rows or None
+        if m[3].upper() == "GPU":
+            gpu_count += 1
+    return _Inventory(rows, gpu_count=gpu_count) if rows else None
 
 
 async def sessions(path):
@@ -99,6 +143,7 @@ class Coordinator:
         self.directory = directory
         self.race = race
         self.inventory_s = None
+        self.baseline_gpu_count = None
         self.prefix = "cg-" + uuid.uuid4().hex[:16]
         self.jobs = {}
         self.released = []
@@ -116,6 +161,8 @@ class Coordinator:
     def save(self, done=False):
         r = self.race
         report = dict(inventory_s=self.inventory_s,
+                      baseline_count=len(r.baseline),
+                      baseline_gpu_count=self.baseline_gpu_count,
                       winner=self.jobs.get(r.winner), starts=r.starts, stop=r.stop_reason,
                       pending=list(r.active), review=r.review, released=self.released,
                       final_inventory=r.final_inventory, elapsed_s=self.elapsed(), done=done)
@@ -187,6 +234,14 @@ class Coordinator:
         if decision == "keep":
             job["verified_s"] = self.elapsed()
         report = self.save()
+        status_part = f" http={event['http_status']}" if event.get("http_status") is not None else ""
+        req_part = f" request_s={event['request_s']}" if "request_s" in event else ""
+        print(
+            f"[colab-gpu] attempt={n} route={job['route']} result={event['result']}"
+            f"{status_part}{req_part} elapsed_s={report['elapsed_s']}",
+            file=sys.stderr,
+            flush=True,
+        )
         if decision == "keep":
             print(json.dumps(report), flush=True)
         if decision == "release_intent":
@@ -233,6 +288,13 @@ class Coordinator:
             r.freeze(self.elapsed(), "inventory_failed")
         else:
             r.set_baseline(base)
+            self.baseline_gpu_count = getattr(base, "gpu_count", 0 if not base else None)
+            if self.baseline_gpu_count:
+                print(
+                    f"[colab-gpu] baseline_sessions={len(base)} baseline_gpu={self.baseline_gpu_count}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         self.save()
         while not r.stop_reason or r.active:
             self.check_cancel(self.elapsed())
@@ -269,7 +331,9 @@ def main():
             parser.error(f"Run directory does not exist: {directory}")
         (directory / "cancel").touch()
         return 0
-    controller = Coordinator(directory, load_race(args.config, parser, order=args.order))
+    race = load_race(args.config, parser, order=args.order)
+    require_cli(parser)
+    controller = Coordinator(directory, race)
 
     def cancel(*_):
         controller.cancelled = True

@@ -168,6 +168,19 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(report["finished_s"], 51.429)
         self.assertEqual(report["attempts"][0]["result_s"], 27.961)
         self.assertIsNone(report["attempts"][0]["http_status"])
+        self.assertEqual(report["baseline_count"], 0)
+        self.assertIsNone(report["baseline_gpu_count"])
+
+    def test_inventory_tracks_gpu_variant_counts(self):
+        empty = acquire.inventory(0, "[colab] No active sessions found on server.\n")
+        self.assertEqual((dict(empty), empty.gpu_count), ({}, 0))
+        mixed = acquire.inventory(
+            0,
+            "[?] ep-cpu | Hardware: CPU | Shape: Standard | Variant: CPU\n"
+            "[s1] ep-gpu | Hardware: L4 | Shape: Standard | Variant: GPU\n",
+        )
+        self.assertEqual(dict(mixed), {"ep-cpu": "?", "ep-gpu": "s1"})
+        self.assertEqual(mixed.gpu_count, 1)
 
     def test_transient_shared_wait(self):
         r = self.run_trace(event(1, 1, "transient"), end_s=25)

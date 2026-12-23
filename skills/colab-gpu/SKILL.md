@@ -11,9 +11,12 @@ the verified winner promptly and finish accounting for pending allocations.
 
 Use Python 3.10+ and an authenticated `colab` CLI on a POSIX host. The
 adapter targets [google-colab-cli 0.8.1](https://github.com/googlecolab/google-colab-cli/tree/v0.8.1).
-The scripts resolve the bundled `config.json` relative to their own path, so you
-can run them by path from any working directory (examples below assume the skill
-directory). Keep a single account for the run.
+The scripts resolve `colab` from `PATH` by default, or use the executable in
+`COLAB_CLI` when the CLI lives in a virtual environment or another non-standard
+directory (validated before creating `--run-dir`). The scripts resolve the
+bundled `config.json` relative to their own path, so you can run them by path
+from any working directory (examples below assume the skill directory). Keep a
+single account for the run.
 [Availability varies](https://research.google.com/colaboratory/faq.html) even with
 compute units. More than one allocation can briefly incur charges. Start a live
 run only when the user has authorized GPU acquisition.
@@ -65,14 +68,21 @@ the coordinator.
   concurrent failures from attempts already in flight in the same wave do not
   double-increment the backoff delay.
 - A rejected shape disables that route. HTTP 502, 503 and 504 errors delay only
-  that route. Authentication errors (including missing or unrefreshable OAuth
-  tokens) or uncertain ownership stop new requests.
+  that route. Against sustained HTTP 503 capacity walls, aggressively raising
+  `max_starts` or shortening `route_wait_s` gives diminishing returns while
+  increasing server queue load and HTTP 429 risk; when the task fits in smaller
+  VRAM, adding fallback routes such as `t4` with `--order` is usually more
+  effective than heavy retries. Authentication errors (including missing or
+  unrefreshable OAuth tokens) or uncertain ownership stop new requests.
 - Allocation refusals (HTTP 412) and rate limits (HTTP 429) delay all routes.
   The coordinator counts each qualifying response separately across all routes
   for the run, while coalescing same-wave backoff delay increases. Set
   `policy.refused_limit` (default 6) and `policy.throttle_limit` (default 3) to
   positive integers. Reaching either limit stops new requests. The report's
   `stop` field identifies the limit as `refused_limit` or `throttle_limit`.
+  Because `colab` maps quota and temporary capacity HTTP 412 errors identically,
+  check `baseline_gpu_count` on single-session tiers and lower `refused_limit`
+  via `--config` if you want faster 412 termination.
 
 ## Start one coordinator
 
@@ -97,8 +107,11 @@ reconciliation.
 
 ## Hand off the winner and finish cleanup
 
-Read the coordinator's JSON lines or the private `state.json`. All times
-are seconds from coordinator startup unless marked as durations.
+Read the coordinator's JSON lines on `stdout` or the private `state.json`. The
+coordinator also writes redacted single-line progress updates to `stderr` after
+each completed attempt (and when baseline GPU sessions exist), keeping `stdout`
+reserved for handoff and final JSON reports. All times are seconds from
+coordinator startup unless marked as durations.
 
 1. **Receipt.** The first successful reply stops new starts.
    `winner.received_s` records when the CLI reported success. If the reply
@@ -122,7 +135,10 @@ are seconds from coordinator startup unless marked as durations.
 
 `pending`, `released` and `review` list attempt IDs starting at 1. Look up
 each ID under `jobs` in `state.json`. For example, `review: [1]` refers to
-`jobs["1"]`. A slot can serve multiple attempts.
+`jobs["1"]`. A slot can serve multiple attempts. `colab new` creates a
+per-attempt `cli-N.json` file only after an assignment succeeds; failed
+attempts leave no `cli-N.json` file on disk, and the coordinator never deletes
+attempt config files.
 
 To cancel before success, run `python3 scripts/acquire.py cancel --run-dir "$RUN"`.
 Allow time for pending requests and cleanup after cancellation or the deadline.
@@ -151,12 +167,12 @@ python3 scripts/poll.py --summary "$RUN/state.json"
 
 The summary reads a live or completed snapshot. It omits aliases, endpoints,
 private paths and raw CLI output. Use `--replay` only for synthetic traces.
-Compare `inventory_s`, `first_start_s`, the winner times, `final_inventory`,
-and `finished_s`. Each completed attempt shows its outcome, the HTTP status when
-identifiable, and the durations of the CLI request and any per-attempt inventory
-lookup (`request_s` and `lookup_s`). A null value indicates unavailable data.
-`backoff_skipped` gives the reason a failed request did not schedule another
-wait.
+Compare `inventory_s`, `baseline_count`, `baseline_gpu_count`, `first_start_s`,
+the winner times, `final_inventory`, and `finished_s`. Each completed attempt
+shows its outcome, the HTTP status when identifiable, and the durations of the
+CLI request and any per-attempt inventory lookup (`request_s` and `lookup_s`).
+A null value indicates unavailable data. `backoff_skipped` gives the reason a
+failed request did not schedule another wait.
 
 ## Hold a session during validation (optional)
 

@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 
-from acquire import inventory
+from acquire import inventory, require_cli, resolve_cli
 from poll import DEFAULT, positive
 
 HOLD_KEYS = frozenset({
@@ -207,10 +207,14 @@ async def terminate_process_group(proc, term_grace):
 
 async def run_cli(path, *args, input_text=None, timeout=30, term_grace=2.0):
     """Run colab CLI with separate stdout/stderr and full process-group cleanup."""
+    try:
+        cmd = resolve_cli()
+    except ValueError:
+        return None, "", "OSERROR"
     env = dict(os.environ, COLAB_CLI_ASSIGN_RETRIES="0", NO_COLOR="1", COLUMNS="240")
     try:
         proc = await asyncio.create_subprocess_exec(
-            "colab", "--config", str(path), *args,
+            cmd, "--config", str(path), *args,
             stdin=asyncio.subprocess.PIPE if input_text is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -807,6 +811,7 @@ def main():
     policy = load_hold(args.config, parser, overrides=overrides)
     if read_session_entry(args.session_config, args.session) is None:
         parser.error("Session not found in --session-config or missing endpoint.")
+    require_cli(parser)
     if directory.exists():
         parser.error("Run directory already exists.")
 
