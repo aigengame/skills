@@ -446,3 +446,60 @@ class CliTests(unittest.TestCase):
         self.cfg["policy"]["order"] = ["a100-hm"]
         self.assertEqual(self.invoke("rejected", 1)["stop"], "no_route")
         self.assertEqual(len(self.calls("new")), 1)
+
+    def test_colab_cli_env_override_and_missing_binary_validation(self):
+        alt = self.root / "venv-bin" / "custom-colab"
+        alt.parent.mkdir()
+        alt.write_text((self.root / "colab").read_text())
+        alt.chmod(0o700)
+        self.cfg["policy"]["order"] = ["l4"]
+        self.path.write_text(json.dumps(self.cfg))
+
+        # Works when PATH is empty and COLAB_CLI points to a custom venv binary.
+        env = dict(os.environ, PATH="", COLAB_CLI=str(alt), TEST_MODE="success")
+        proc = subprocess.run(self.command("start", "--config", str(self.path)),
+                              env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertEqual(json.loads(proc.stdout.splitlines()[-1])["winner"]["endpoint"], "ep1")
+
+        # Missing or empty COLAB_CLI fails before creating run dir and omits private path.
+        for label, extra_env in (
+            ("missing-path", {"PATH": ""}),
+            ("empty-env", {"PATH": "", "COLAB_CLI": "   "}),
+            ("missing-env", {"PATH": "", "COLAB_CLI": "/private/secret/no-such-colab"}),
+        ):
+            with self.subTest(label=label):
+                self.directory = self.root / f"run-{label}"
+                bad_env = {k: v for k, v in os.environ.items() if k != "COLAB_CLI"}
+                bad_env.update(extra_env, TEST_MODE="success")
+                bad = subprocess.run(self.command("start", "--config", str(self.path)),
+                                     env=bad_env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(bad.returncode, 2, (bad.stdout, bad.stderr))
+                self.assertIn("COLAB_CLI", bad.stderr)
+                self.assertNotIn("/private/secret/no-such-colab", bad.stderr)
+                self.assertNotIn("Traceback", bad.stderr)
+                self.assertFalse(self.directory.exists())
+
+    def test_baseline_counts_and_redacted_stderr_progress_preserve_stdout_contract(self):
+        self.cfg["policy"].update(order=["l4"], max_starts=1)
+        self.path.write_text(json.dumps(self.cfg))
+        proc = subprocess.run(self.command("start", "--config", str(self.path)),
+                              env=self.environment("transient"), capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+        self.assertNotIn("PRIVATE_TEST_OUTPUT", proc.stdout + proc.stderr)
+        self.assertNotIn("old", proc.stderr)
+        self.assertNotIn(str(self.directory), proc.stderr)
+        # Stdout remains a single final JSON report line.
+        stdout_lines = proc.stdout.splitlines()
+        self.assertEqual(len(stdout_lines), 1)
+        report = json.loads(stdout_lines[0])
+        self.assertEqual(report["baseline_count"], 1)
+        self.assertEqual(report["baseline_gpu_count"], 1)
+        # Stderr includes redacted baseline notice and per-attempt progress line.
+        self.assertIn("[colab-gpu] baseline_sessions=1 baseline_gpu=1", proc.stderr)
+        self.assertRegex(proc.stderr, r"\[colab-gpu\] attempt=1 route=l4 result=transient http=503 request_s=")
+        # Summary exposes redacted baseline counts.
+        summary = self.summary()
+        self.assertEqual(summary["baseline_count"], 1)
+        self.assertEqual(summary["baseline_gpu_count"], 1)
+        self.assertNotIn("old", json.dumps(summary))

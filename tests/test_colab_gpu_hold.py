@@ -761,6 +761,31 @@ class HoldCliTests(unittest.TestCase):
                 self.assert_redacted(proc.stdout + proc.stderr)
                 self.assertFalse(self.run_dir.exists())
 
+    def test_colab_cli_env_override_and_validation(self):
+        alt = self.root / "venv-bin" / "custom-colab"
+        alt.parent.mkdir()
+        alt.write_text((self.root / "colab").read_text())
+        alt.chmod(0o700)
+
+        env = dict(os.environ, PATH="", COLAB_CLI=str(alt), FAKE_ROOT=str(self.root), TEST_MODE="ok")
+        proc = subprocess.run(
+            self.start_cmd("--mode", "status", "--ttl-s", "2", "--grace-s", "0",
+                           "--interval-s", "1", "--jitter-s", "0", "--on-expire", "stop_probe"),
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertGreaterEqual(json.loads(proc.stdout.splitlines()[-1])["probes_ok"], 1)
+
+        self.run_dir = self.root / "hold-run-bad-cli"
+        bad_env = dict(os.environ, PATH="", COLAB_CLI="/private/secret/missing-colab",
+                       FAKE_ROOT=str(self.root), TEST_MODE="ok")
+        bad = subprocess.run(self.start_cmd("--ttl-s", "1", "--grace-s", "0"),
+                             env=bad_env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(bad.returncode, 2, (bad.stdout, bad.stderr))
+        self.assertIn("COLAB_CLI", bad.stderr)
+        self.assertNotIn("/private/secret/missing-colab", bad.stderr)
+        self.assertFalse(self.run_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

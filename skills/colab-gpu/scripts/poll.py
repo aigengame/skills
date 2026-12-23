@@ -253,7 +253,10 @@ def summarize(state):
     if winner:
         winner = {k: winner[k] for k in ("slot", "route", "received_s", "verified_s")}
     first = next(iter(attempts.values()), {})
+    baseline_count = state.get("baseline_count", len(state.get("baseline", ())))
+    baseline_gpu_count = state.get("baseline_gpu_count")
     return dict(inventory_s=state["inventory_s"],
+                baseline_count=baseline_count, baseline_gpu_count=baseline_gpu_count,
                 first_start_s=first.get("start_s"), starts=state["starts"], winner=winner,
                 stop=state["stop"], done=state["done"], pending=state["pending"],
                 released=state["released"], review=state["review"],
